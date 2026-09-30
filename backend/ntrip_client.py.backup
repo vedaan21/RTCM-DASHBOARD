@@ -1,0 +1,212 @@
+import base64
+import os
+import socket
+import time
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+class NTRIPClient:
+
+    def __init__(self):
+
+        self.host = os.getenv("NTRIP_HOST")
+        self.port = int(os.getenv("NTRIP_PORT", "2101"))
+        self.mountpoint = os.getenv("NTRIP_MOUNTPOINT")
+        self.username = os.getenv("NTRIP_USERNAME")
+        self.password = os.getenv("NTRIP_PASSWORD")
+
+        self.socket = None
+        self.running = False
+        self.connected = False
+
+        self.bytes_received = 0
+        self.started_at = None
+
+        # RTCM bytes that may arrive together
+        # with the NTRIP response.
+        self.pending_data = b""
+
+        # Time of the most recent successful data read.
+        self.last_data_time = None
+
+        # How long the stream may remain silent before
+        # we consider the connection stale.
+        self.max_idle_seconds = 30
+
+    def connect(self):
+
+        if not all([
+            self.host,
+            self.port,
+            self.mountpoint,
+            self.username,
+            self.password
+        ]):
+            raise RuntimeError(
+                "NTRIP configuration is incomplete. "
+                "Check your .env file."
+            )
+
+        auth = base64.b64encode(
+            f"{self.username}:{self.password}".encode()
+        ).decode()
+
+        request = (
+            f"GET /{self.mountpoint} HTTP/1.0\r\n"
+            f"Host: {self.host}:{self.port}\r\n"
+            f"User-Agent: NTRIP RTCM-Dashboard/1.0\r\n"
+            f"Authorization: Basic {auth}\r\n"
+            f"Ntrip-Version: Ntrip/1.0\r\n"
+            f"Connection: keep-alive\r\n"
+            f"\r\n"
+        ).encode()
+
+        self.socket = socket.create_connection(
+            (self.host, self.port),
+            timeout=15
+        )
+
+        self.socket.sendall(request)
+
+        self.socket.settimeout(5)
+
+        response = self.socket.recv(4096)
+
+        if not response:
+            self.close()
+
+            raise RuntimeError(
+                "NTRIP caster closed the connection."
+            )
+
+        if b"200 OK" not in response:
+
+            self.close()
+
+            raise RuntimeError(
+                "NTRIP connection rejected:\n"
+                + response.decode(
+                    "latin1",
+                    errors="replace"
+                )
+            )
+
+        header_end = response.find(b"\r\n\r\n")
+
+        if header_end != -1:
+
+            headers = response[:header_end + 4]
+
+            self.pending_data = response[
+                header_end + 4:
+            ]
+
+        else:
+
+            status_end = response.find(b"\r\n")
+
+            if status_end != -1:
+
+                headers = response[:status_end + 2]
+
+                self.pending_data = response[
+                    status_end + 2:
+                ]
+
+            else:
+
+                headers = response
+                self.pending_data = b""
+
+        self.connected = True
+        self.running = True
+        self.started_at = time.time()
+
+        if self.pending_data:
+            self.last_data_time = time.time()
+        else:
+            self.last_data_time = time.time()
+
+        return headers
+
+    def read(self, size=8192):
+
+        if not self.socket or not self.connected:
+            raise RuntimeError(
+                "NTRIP client is not connected."
+            )
+
+        try:
+
+            if self.pending_data:
+
+                data = self.pending_data[:size]
+
+                self.pending_data = (
+                    self.pending_data[size:]
+                )
+
+            else:
+
+                data = self.socket.recv(size)
+
+            if data:
+
+                self.bytes_received += len(data)
+
+                self.last_data_time = time.time()
+
+                return data
+
+            # recv() returning empty bytes means
+            # the remote side closed the connection.
+            self.connected = False
+            self.running = False
+
+            raise RuntimeError(
+                "NTRIP caster closed the RTCM stream."
+            )
+
+        except socket.timeout:
+
+            if (
+                self.last_data_time is not None
+                and time.time() - self.last_data_time
+                >= self.max_idle_seconds
+            ):
+
+                self.connected = False
+                self.running = False
+
+                raise RuntimeError(
+                    "NTRIP RTCM stream timed out after "
+                    f"{self.max_idle_seconds} seconds "
+                    "without receiving data."
+                )
+
+            # A short timeout is not yet a failure.
+            # Return None so the worker can continue
+            # checking the connection.
+            return None
+
+    def close(self):
+
+        self.running = False
+        self.connected = False
+
+        if self.socket:
+
+            try:
+                self.socket.close()
+
+            except Exception:
+                pass
+
+        self.socket = None
+        self.pending_data = b""
+
+
+ntrip_client = NTRIPClient()

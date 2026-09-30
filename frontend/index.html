@@ -1,0 +1,1892 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<title>RTCM Monitoring Dashboard</title>
+
+<style>
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+    background: #f5f7fa;
+    color: #17202a;
+}
+
+header {
+    background: #111827;
+    color: white;
+    padding: 22px 30px;
+}
+
+.header-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 20px;
+}
+
+h1 {
+    margin: 0;
+    font-size: 25px;
+}
+
+.subtitle {
+    margin-top: 5px;
+    color: #9ca3af;
+    font-size: 14px;
+}
+
+.live-badge {
+    padding: 8px 14px;
+    border-radius: 20px;
+    background: #1f2937;
+    color: #9ca3af;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.live-badge.connected {
+    color: #86efac;
+}
+
+.live-badge.error {
+    color: #fca5a5;
+}
+
+.container {
+    max-width: 1450px;
+    margin: auto;
+    padding: 25px;
+}
+
+.card {
+    background: white;
+    border: 1px solid #e5e7eb;
+    border-radius: 12px;
+    padding: 20px;
+    margin-bottom: 20px;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.04);
+}
+
+.card-title {
+    font-size: 17px;
+    font-weight: 700;
+    margin-bottom: 15px;
+}
+
+.overview {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 15px;
+}
+
+.stat {
+    background: #f8fafc;
+    border: 1px solid #e5e7eb;
+    border-radius: 10px;
+    padding: 16px;
+}
+
+.stat-label {
+    font-size: 12px;
+    color: #6b7280;
+    margin-bottom: 7px;
+}
+
+.stat-value {
+    font-size: 20px;
+    font-weight: 700;
+}
+
+.status-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 15px;
+}
+
+.status-card {
+    border: 1px solid #e5e7eb;
+    border-radius: 10px;
+    padding: 18px;
+}
+
+.status-title {
+    font-weight: 700;
+    margin-bottom: 8px;
+}
+
+.status-value {
+    font-size: 17px;
+    font-weight: 600;
+}
+
+.status-sub {
+    margin-top: 5px;
+    color: #6b7280;
+    font-size: 13px;
+}
+
+.green {
+    color: #15803d;
+}
+
+.red {
+    color: #dc2626;
+}
+
+.orange {
+    color: #c2410c;
+}
+
+.gray {
+    color: #6b7280;
+}
+
+.buttons {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+button {
+    border: none;
+    border-radius: 8px;
+    padding: 10px 16px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.btn-record {
+    background: #16a34a;
+    color: white;
+}
+
+.btn-stop {
+    background: #dc2626;
+    color: white;
+}
+
+.btn-download {
+    background: #2563eb;
+    color: white;
+}
+
+button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.recording-status {
+    margin-top: 12px;
+    color: #6b7280;
+    font-size: 13px;
+}
+
+.recording-dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    background: #dc2626;
+    border-radius: 50%;
+    margin-right: 6px;
+}
+
+.table-wrapper {
+    overflow-x: auto;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+th,
+td {
+    text-align: left;
+    padding: 12px 10px;
+    border-bottom: 1px solid #e5e7eb;
+    font-size: 13px;
+}
+
+th {
+    background: #f8fafc;
+    color: #374151;
+    font-size: 12px;
+    text-transform: uppercase;
+}
+
+.message-row {
+    cursor: pointer;
+}
+
+.message-row:hover {
+    background: #f8fafc;
+}
+
+.badge {
+    display: inline-block;
+    padding: 4px 9px;
+    border-radius: 12px;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.badge-green {
+    background: #dcfce7;
+    color: #166534;
+}
+
+.badge-gray {
+    background: #f3f4f6;
+    color: #4b5563;
+}
+
+.badge-red {
+    background: #fee2e2;
+    color: #991b1b;
+}
+
+.detail-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 15px;
+    margin-bottom: 15px;
+}
+
+.detail-title {
+    font-size: 18px;
+    font-weight: 700;
+}
+
+.detail-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+    margin-bottom: 18px;
+}
+
+.detail-stat {
+    background: #f8fafc;
+    border: 1px solid #e5e7eb;
+    padding: 12px;
+    border-radius: 8px;
+}
+
+.detail-stat-label {
+    font-size: 11px;
+    color: #6b7280;
+}
+
+.detail-stat-value {
+    margin-top: 4px;
+    font-size: 14px;
+    font-weight: 700;
+}
+
+.raw {
+    background: #111827;
+    color: #d1d5db;
+    padding: 15px;
+    border-radius: 8px;
+    overflow-x: auto;
+    font-family: monospace;
+    font-size: 12px;
+    line-height: 1.6;
+    max-height: 180px;
+    margin-bottom: 20px;
+}
+
+.fields-table {
+    max-height: 650px;
+    overflow: auto;
+    border: 1px solid #e5e7eb;
+    border-radius: 8px;
+}
+
+.fields-table table {
+    min-width: 850px;
+}
+
+.field-name {
+    font-family: monospace;
+    color: #2563eb;
+    font-weight: 600;
+}
+
+.field-value {
+    font-family: monospace;
+    word-break: break-word;
+}
+
+.empty {
+    padding: 25px;
+    text-align: center;
+    color: #6b7280;
+}
+
+.error {
+    color: #dc2626;
+    background: #fef2f2;
+    border: 1px solid #fecaca;
+    padding: 12px;
+    border-radius: 8px;
+    margin-bottom: 15px;
+}
+
+@media (max-width: 900px) {
+    .overview {
+        grid-template-columns: repeat(2, 1fr);
+    }
+
+    .status-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .detail-grid {
+        grid-template-columns: repeat(2, 1fr);
+    }
+}
+
+@media (max-width: 600px) {
+    .container {
+        padding: 15px;
+    }
+
+    .overview {
+        grid-template-columns: 1fr;
+    }
+
+    .detail-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .header-row {
+        align-items: flex-start;
+        flex-direction: column;
+    }
+}
+</style>
+</head>
+
+<body>
+
+<header>
+
+    <div class="header-row">
+
+        <div>
+
+            <h1>RTCM Monitor</h1>
+
+            <div class="subtitle">
+                Level-2 Actual RTCM Information Dashboard • NXRTK
+            </div>
+
+        </div>
+
+        <div id="liveBadge" class="live-badge">
+            CHECKING...
+        </div>
+
+    </div>
+
+</header>
+
+
+<div class="container">
+
+    <!-- =========================================
+         RTCM STREAM OVERVIEW
+    ========================================== -->
+
+    <div class="card">
+
+        <div class="card-title">
+            RTCM Stream Overview
+        </div>
+
+        <div class="overview">
+
+            <!-- NTRIP -->
+
+            <div class="stat">
+
+                <div class="stat-label">
+                    NTRIP
+                </div>
+
+                <div
+                    id="ntripStatus"
+                    class="stat-value">
+                    Checking...
+                </div>
+
+            </div>
+
+
+            <!-- RTCM STREAM -->
+
+            <div class="stat">
+
+                <div class="stat-label">
+                    RTCM Stream
+                </div>
+
+                <div
+                    id="streamStatus"
+                    class="stat-value">
+                    Checking...
+                </div>
+
+            </div>
+
+
+            <!-- DATA RECEIVED -->
+
+            <div class="stat">
+
+                <div class="stat-label">
+                    Data Received
+                </div>
+
+                <div
+                    id="dataReceived"
+                    class="stat-value">
+                    —
+                </div>
+
+            </div>
+
+        </div>
+
+    </div>
+
+
+    <!-- =========================================
+         CONNECTION STATUS
+    ========================================== -->
+
+    <div class="card">
+
+        <div class="card-title">
+            Connection Status
+        </div>
+
+        <div class="status-grid">
+
+            <div class="status-card">
+
+                <div class="status-title">
+                    NTRIP Caster
+                </div>
+
+                <div
+                    id="ntripStatusDetail"
+                    class="status-value gray">
+                    Checking...
+                </div>
+
+                <div
+                    id="ntripStatusSub"
+                    class="status-sub">
+                    Checking NTRIP connection
+                </div>
+
+            </div>
+
+        </div>
+
+    </div>
+
+
+    <!-- =========================================
+         RECORDING
+    ========================================== -->
+
+    <div class="card">
+
+        <div class="card-title">
+            Recording
+        </div>
+
+        <div class="buttons">
+
+            <button
+                id="recordButton"
+                class="btn-record"
+                onclick="startRecording()">
+
+                ● Record
+
+            </button>
+
+
+            <button
+                id="stopButton"
+                class="btn-stop"
+                onclick="stopRecording()"
+                disabled>
+
+                ■ Stop Recording
+
+            </button>
+
+
+            <button
+                class="btn-download"
+                onclick="downloadRecording()">
+
+                ↓ Download
+
+            </button>
+
+        </div>
+
+
+        <div
+            id="recordingStatus"
+            class="recording-status">
+
+            <span class="recording-dot"></span>
+
+            Not recording
+
+        </div>
+
+    </div>
+
+
+    <!-- =========================================
+         RTCM MESSAGE SUMMARY
+    ========================================== -->
+
+    <div class="card">
+
+        <div class="card-title">
+            RTCM Message Summary
+        </div>
+
+        <div
+            id="summaryDescription"
+            class="status-sub"
+            style="margin-bottom:15px;">
+
+            Detected RTCM message types in the live stream
+
+        </div>
+
+
+        <div
+            id="summaryError"
+            class="error"
+            style="display:none;">
+        </div>
+
+
+        <div
+            id="summaryContainer">
+
+            <div class="empty">
+
+                Waiting for RTCM messages...
+
+            </div>
+
+        </div>
+
+    </div>
+
+
+    <!-- =========================================
+         MESSAGE DETAILS
+    ========================================== -->
+
+    <div
+        id="detailsCard"
+        class="card"
+        style="display:none;">
+
+        <div class="detail-header">
+
+            <div>
+
+                <div
+                    id="detailTitle"
+                    class="detail-title">
+
+                    RTCM Message Details
+
+                </div>
+
+                <div
+                    id="detailDescription"
+                    class="status-sub">
+
+                </div>
+
+            </div>
+
+        </div>
+
+
+        <div class="detail-grid">
+
+            <div class="detail-stat">
+
+                <div class="detail-stat-label">
+                    Message Type
+                </div>
+
+                <div
+                    id="detailMessageType"
+                    class="detail-stat-value">
+
+                    —
+
+                </div>
+
+            </div>
+
+
+            <div class="detail-stat">
+
+                <div class="detail-stat-label">
+                    Raw Size
+                </div>
+
+                <div
+                    id="detailRawSize"
+                    class="detail-stat-value">
+
+                    —
+
+                </div>
+
+            </div>
+
+
+            <div class="detail-stat">
+
+                <div class="detail-stat-label">
+                    CRC
+                </div>
+
+                <div
+                    id="detailCRC"
+                    class="detail-stat-value">
+
+                    —
+
+                </div>
+
+            </div>
+
+
+            <div class="detail-stat">
+
+                <div class="detail-stat-label">
+                    Decoder
+                </div>
+
+                <div
+                    id="detailDecoder"
+                    class="detail-stat-value">
+
+                    —
+
+                </div>
+
+            </div>
+
+        </div>
+
+
+        <div
+            style="
+                font-size:13px;
+                font-weight:700;
+                margin-bottom:8px;
+            ">
+
+            Raw RTCM Frame
+
+        </div>
+
+
+        <div
+            id="rawHex"
+            class="raw">
+
+            —
+
+        </div>
+
+
+        <div
+            style="
+                font-size:13px;
+                font-weight:700;
+                margin-bottom:8px;
+            ">
+
+            Level-2 Decoded Fields
+
+        </div>
+
+
+        <div
+            id="fieldsContainer"
+            class="fields-table">
+
+            <div class="empty">
+
+                Select a message to view decoded fields.
+
+            </div>
+
+        </div>
+
+    </div>
+
+</div>
+
+
+<script>
+
+const API_BASE = "http://127.0.0.1:8000";
+
+let recording = false;
+
+
+/* =========================================================
+   HELPER FUNCTIONS
+========================================================= */
+
+function escapeHtml(value) {
+
+    return String(value)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#039;");
+
+}
+
+
+function formatBytes(bytes) {
+
+    if (
+        bytes === null ||
+        bytes === undefined ||
+        Number.isNaN(Number(bytes))
+    ) {
+        return "—";
+    }
+
+    bytes = Number(bytes);
+
+    if (bytes < 1024) {
+        return bytes + " B";
+    }
+
+    if (bytes < 1024 * 1024) {
+        return (
+            bytes / 1024
+        ).toFixed(1) + " KB";
+    }
+
+    return (
+        bytes / (1024 * 1024)
+    ).toFixed(3) + " MB";
+
+}
+
+
+function formatValue(value) {
+
+    if (
+        value === null ||
+        value === undefined
+    ) {
+        return "";
+    }
+
+    if (typeof value === "object") {
+        try {
+            return JSON.stringify(value);
+        } catch {
+            return String(value);
+        }
+    }
+
+    return String(value);
+
+}
+
+
+/* =========================================================
+   LIVE STATUS
+========================================================= */
+
+async function loadLiveStatus() {
+
+    try {
+
+        const response = await fetch(
+            API_BASE + "/api/live/status?ts=" + Date.now(),
+            { cache: "no-store" }
+        );
+
+        if (!response.ok) {
+            throw new Error(
+                "Backend returned " +
+                response.status
+            );
+        }
+
+        const data =
+            await response.json();
+
+
+        const status =
+            data.status || "DISCONNECTED";
+
+
+        /* -----------------------------
+           Header live badge
+        ----------------------------- */
+
+        const badge =
+            document.getElementById(
+                "liveBadge"
+            );
+
+
+        badge.classList.remove(
+            "connected",
+            "error"
+        );
+
+
+        if (status === "CONNECTED") {
+
+            badge.textContent =
+                "● LIVE";
+
+            badge.classList.add(
+                "connected"
+            );
+
+        } else if (status === "ERROR") {
+
+            badge.textContent =
+                "● ERROR";
+
+            badge.classList.add(
+                "error"
+            );
+
+        } else if (status === "CONNECTING") {
+
+            badge.textContent =
+                "● CONNECTING";
+
+        } else {
+
+            badge.textContent =
+                "● OFFLINE";
+
+        }
+
+
+        /* -----------------------------
+           NTRIP
+        ----------------------------- */
+
+        const ntripStatus =
+            document.getElementById(
+                "ntripStatus"
+            );
+
+        const ntripDetail =
+            document.getElementById(
+                "ntripStatusDetail"
+            );
+
+        const ntripSub =
+            document.getElementById(
+                "ntripStatusSub"
+            );
+
+
+        if (status === "CONNECTED") {
+
+            ntripStatus.textContent =
+                "Connected";
+
+            ntripStatus.className =
+                "stat-value green";
+
+            ntripDetail.textContent =
+                "Connected";
+
+            ntripDetail.className =
+                "status-value green";
+
+            ntripSub.textContent =
+                data.host
+                    ? data.host +
+                      ":" +
+                      data.port +
+                      " • " +
+                      data.mountpoint
+                    : "NXRTK-MSM5";
+
+        } else if (status === "CONNECTING") {
+
+            ntripStatus.textContent =
+                "Connecting";
+
+            ntripStatus.className =
+                "stat-value orange";
+
+            ntripDetail.textContent =
+                "Connecting";
+
+            ntripDetail.className =
+                "status-value orange";
+
+            ntripSub.textContent =
+                "Connecting to NXRTK-MSM5";
+
+        } else if (status === "ERROR") {
+
+            ntripStatus.textContent =
+                "Error";
+
+            ntripStatus.className =
+                "stat-value red";
+
+            ntripDetail.textContent =
+                "Error";
+
+            ntripDetail.className =
+                "status-value red";
+
+            ntripSub.textContent =
+                data.error ||
+                "NTRIP stream error";
+
+        } else {
+
+            ntripStatus.textContent =
+                "Disconnected";
+
+            ntripStatus.className =
+                "stat-value gray";
+
+            ntripDetail.textContent =
+                "Disconnected";
+
+            ntripDetail.className =
+                "status-value gray";
+
+            ntripSub.textContent =
+                "NTRIP stream is not running";
+
+        }
+
+
+        /* -----------------------------
+           RTCM Stream
+        ----------------------------- */
+
+        const streamStatus =
+            document.getElementById(
+                "streamStatus"
+            );
+
+
+        if (status === "CONNECTED") {
+
+            streamStatus.textContent =
+                "Receiving";
+
+            streamStatus.className =
+                "stat-value green";
+
+        } else if (status === "CONNECTING") {
+
+            streamStatus.textContent =
+                "Connecting";
+
+            streamStatus.className =
+                "stat-value orange";
+
+        } else if (status === "ERROR") {
+
+            streamStatus.textContent =
+                "Error";
+
+            streamStatus.className =
+                "stat-value red";
+
+        } else {
+
+            streamStatus.textContent =
+                "Stopped";
+
+            streamStatus.className =
+                "stat-value gray";
+
+        }
+
+
+        /* -----------------------------
+           Data Received
+        ----------------------------- */
+
+        document.getElementById(
+            "dataReceived"
+        ).textContent =
+            formatBytes(
+                data.bytes_received || 0
+            );
+
+    } catch (error) {
+
+        console.error(
+            "Live status error:",
+            error
+        );
+
+
+        document.getElementById(
+            "liveBadge"
+        ).textContent =
+            "● BACKEND ERROR";
+
+
+        document.getElementById(
+            "liveBadge"
+        ).className =
+            "live-badge error";
+
+
+        document.getElementById(
+            "ntripStatus"
+        ).textContent =
+            "Unavailable";
+
+
+        document.getElementById(
+            "ntripStatus"
+        ).className =
+            "stat-value red";
+
+
+        document.getElementById(
+            "streamStatus"
+        ).textContent =
+            "Unavailable";
+
+
+        document.getElementById(
+            "streamStatus"
+        ).className =
+            "stat-value red";
+
+    }
+
+}
+
+
+/* =========================================================
+   LIVE MESSAGE SUMMARY
+========================================================= */
+
+async function loadSummary() {
+
+    const container =
+        document.getElementById(
+            "summaryContainer"
+        );
+
+    const errorBox =
+        document.getElementById(
+            "summaryError"
+        );
+
+
+    try {
+
+        const response = await fetch(
+            API_BASE + "/api/live/messages?ts=" + Date.now(),
+            { cache: "no-store" }
+        );
+
+
+        if (!response.ok) {
+
+            throw new Error(
+                "Backend returned " +
+                response.status
+            );
+
+        }
+
+
+        const data =
+            await response.json();
+
+
+        const messages =
+            Array.isArray(data.messages)
+                ? data.messages
+                : [];
+
+
+        errorBox.style.display =
+            "none";
+
+
+        if (messages.length === 0) {
+
+            container.innerHTML = `
+
+                <div class="empty">
+
+                    No live RTCM messages received yet.
+
+                </div>
+
+            `;
+
+            return;
+
+        }
+
+
+        let html = `
+
+            <div class="table-wrapper">
+
+                <table>
+
+                    <thead>
+
+                        <tr>
+
+                            <th>Message Type</th>
+
+                            <th>Description</th>
+
+                            <th>Count</th>
+
+                            <th>Bytes</th>
+
+                            <th>Status</th>
+
+                        </tr>
+
+                    </thead>
+
+                    <tbody>
+
+        `;
+
+
+        for (const message of messages) {
+
+            html += `
+
+                <tr
+                    class="message-row"
+                    onclick="loadMessage(
+                        ${message.message_type}
+                    )">
+
+                    <td>
+
+                        <strong>
+
+                            RTCM ${message.message_type}
+
+                        </strong>
+
+                    </td>
+
+
+                    <td>
+
+                        ${escapeHtml(
+                            message.description ||
+                            "Unknown RTCM message"
+                        )}
+
+                    </td>
+
+
+                    <td>
+
+                        ${message.count || 0}
+
+                    </td>
+
+
+                    <td>
+
+                        ${formatBytes(
+                            message.bytes || 0
+                        )}
+
+                    </td>
+
+
+                    <td>
+
+                        <span
+                            class="badge badge-green">
+
+                            VALID
+
+                        </span>
+
+                    </td>
+
+                </tr>
+
+            `;
+
+        }
+
+
+        html += `
+
+                    </tbody>
+
+                </table>
+
+            </div>
+
+        `;
+
+
+        container.innerHTML =
+            html;
+
+
+    } catch (error) {
+
+        console.error(
+            "Summary error:",
+            error
+        );
+
+
+        errorBox.textContent =
+            "Could not load live RTCM messages: " +
+            error.message;
+
+
+        errorBox.style.display =
+            "block";
+
+
+        container.innerHTML = `
+
+            <div class="empty">
+
+                Waiting for live RTCM data...
+
+            </div>
+
+        `;
+
+    }
+
+}
+
+
+/* =========================================================
+   MESSAGE DETAILS
+========================================================= */
+
+async function loadMessage(messageType) {
+
+    const detailsCard =
+        document.getElementById(
+            "detailsCard"
+        );
+
+
+    detailsCard.style.display =
+        "block";
+
+
+    document.getElementById(
+        "detailTitle"
+    ).textContent =
+        "RTCM " + messageType;
+
+
+    document.getElementById(
+        "detailDescription"
+    ).textContent =
+        "Loading...";
+
+
+    document.getElementById(
+        "rawHex"
+    ).textContent =
+        "Loading...";
+
+
+    document.getElementById(
+        "fieldsContainer"
+    ).innerHTML = `
+
+        <div class="empty">
+
+            Loading decoded fields...
+
+        </div>
+
+    `;
+
+
+    try {
+
+        const response = await fetch(
+
+            API_BASE +
+            "/api/live/message/" +
+            encodeURIComponent(
+                messageType
+            )
+
+        );
+
+
+        if (!response.ok) {
+
+            const errorData =
+                await response.json()
+                    .catch(() => null);
+
+
+            throw new Error(
+                errorData?.detail ||
+                "Backend returned " +
+                response.status
+            );
+
+        }
+
+
+        const data =
+            await response.json();
+
+
+        document.getElementById(
+            "detailTitle"
+        ).textContent =
+            "RTCM " +
+            data.message_type;
+
+
+        document.getElementById(
+            "detailDescription"
+        ).textContent =
+            data.description ||
+            "Unknown RTCM message";
+
+
+        document.getElementById(
+            "detailMessageType"
+        ).textContent =
+            data.message_type;
+
+
+        const rawHex =
+            data.raw_hex || "";
+
+
+        document.getElementById(
+            "detailRawSize"
+        ).textContent =
+            formatBytes(
+                rawHex.length / 2
+            );
+
+
+        document.getElementById(
+            "detailCRC"
+        ).textContent =
+            data.crc || "—";
+
+
+        document.getElementById(
+            "detailDecoder"
+        ).textContent =
+            data.decoder || "—";
+
+
+        document.getElementById(
+            "rawHex"
+        ).textContent =
+            rawHex ||
+            "No raw RTCM data";
+
+
+        renderFields(
+            data.fields || []
+        );
+
+
+        detailsCard.scrollIntoView({
+            behavior: "smooth",
+            block: "start"
+        });
+
+
+    } catch (error) {
+
+        console.error(
+            "Message detail error:",
+            error
+        );
+
+
+        document.getElementById(
+            "detailDescription"
+        ).textContent =
+            "Unable to load message";
+
+
+        document.getElementById(
+            "rawHex"
+        ).textContent =
+            error.message;
+
+
+        document.getElementById(
+            "fieldsContainer"
+        ).innerHTML = `
+
+            <div class="empty">
+
+                ${escapeHtml(
+                    error.message
+                )}
+
+            </div>
+
+        `;
+
+    }
+
+}
+
+
+/* =========================================================
+   LEVEL-2 FIELDS
+========================================================= */
+
+function renderFields(fields) {
+
+    const container =
+        document.getElementById(
+            "fieldsContainer"
+        );
+
+
+    if (
+        !Array.isArray(fields) ||
+        fields.length === 0
+    ) {
+
+        container.innerHTML = `
+
+            <div class="empty">
+
+                No decoded fields available.
+
+            </div>
+
+        `;
+
+        return;
+
+    }
+
+
+    let html = `
+
+        <table>
+
+            <thead>
+
+                <tr>
+
+                    <th>Field</th>
+
+                    <th>Decoded Name</th>
+
+                    <th>Value</th>
+
+                    <th>Type</th>
+
+                    <th>Bits</th>
+
+                    <th>Scale</th>
+
+                    <th>Unit</th>
+
+                </tr>
+
+            </thead>
+
+            <tbody>
+
+    `;
+
+
+    for (const item of fields) {
+
+        html += `
+
+            <tr>
+
+                <td class="field-name">
+
+                    ${escapeHtml(
+                        item.field ?? ""
+                    )}
+
+                </td>
+
+
+                <td>
+
+                    ${escapeHtml(
+                        item.name ?? ""
+                    )}
+
+                </td>
+
+
+                <td class="field-value">
+
+                    ${escapeHtml(
+                        formatValue(
+                            item.value
+                        )
+                    )}
+
+                </td>
+
+
+                <td>
+
+                    ${escapeHtml(
+                        item.type ?? "—"
+                    )}
+
+                </td>
+
+
+                <td>
+
+                    ${escapeHtml(
+                        item.bits ?? "—"
+                    )}
+
+                </td>
+
+
+                <td>
+
+                    ${escapeHtml(
+                        item.scale ?? "—"
+                    )}
+
+                </td>
+
+
+                <td>
+
+                    ${escapeHtml(
+                        item.unit ?? "—"
+                    )}
+
+                </td>
+
+            </tr>
+
+        `;
+
+    }
+
+
+    html += `
+
+            </tbody>
+
+        </table>
+
+    `;
+
+
+    container.innerHTML =
+        html;
+
+}
+
+
+/* =========================================================
+   RECORDING
+========================================================= */
+
+async function startRecording() {
+
+    if (recording) {
+        return;
+    }
+
+
+    try {
+
+        const response = await fetch(
+
+            API_BASE +
+            "/api/recording/start",
+
+            {
+                method: "POST"
+            }
+
+        );
+
+
+        if (!response.ok) {
+
+            throw new Error(
+                "Backend returned " +
+                response.status
+            );
+
+        }
+
+
+        const data =
+            await response.json();
+
+
+        recording = true;
+
+
+        document.getElementById(
+            "recordButton"
+        ).disabled = true;
+
+
+        document.getElementById(
+            "stopButton"
+        ).disabled = false;
+
+
+        document.getElementById(
+            "recordingStatus"
+        ).innerHTML = `
+
+            <span class="recording-dot"></span>
+
+            Recording: ${escapeHtml(
+                data.file ||
+                "live recording"
+            )}
+
+        `;
+
+
+    } catch (error) {
+
+        alert(
+            "Could not start recording:\n" +
+            error.message
+        );
+
+        console.error(error);
+
+    }
+
+}
+
+
+async function stopRecording() {
+
+    if (!recording) {
+        return;
+    }
+
+
+    try {
+
+        const response = await fetch(
+
+            API_BASE +
+            "/api/recording/stop",
+
+            {
+                method: "POST"
+            }
+
+        );
+
+
+        if (!response.ok) {
+
+            throw new Error(
+                "Backend returned " +
+                response.status
+            );
+
+        }
+
+
+        const data =
+            await response.json();
+
+
+        recording = false;
+
+
+        document.getElementById(
+            "recordButton"
+        ).disabled = false;
+
+
+        document.getElementById(
+            "stopButton"
+        ).disabled = true;
+
+
+        document.getElementById(
+            "recordingStatus"
+        ).innerHTML = `
+
+            Recording stopped
+
+            ${
+                data.file
+                    ? "• " + escapeHtml(data.file)
+                    : ""
+            }
+
+            ${
+                data.bytes !== undefined
+                    ? "• " +
+                      formatBytes(data.bytes)
+                    : ""
+            }
+
+            ${
+                data.frames !== undefined
+                    ? "• " +
+                      data.frames +
+                      " frames"
+                    : ""
+            }
+
+        `;
+
+
+    } catch (error) {
+
+        alert(
+            "Could not stop recording:\n" +
+            error.message
+        );
+
+        console.error(error);
+
+    }
+
+}
+
+
+/* =========================================================
+   DOWNLOAD
+========================================================= */
+
+function downloadRecording() {
+
+    window.open(
+        API_BASE +
+        "/api/rtcm/download",
+        "_blank"
+    );
+
+}
+
+
+/* =========================================================
+   INITIAL LOAD
+========================================================= */
+
+
+let dashboardRefreshing = false;
+
+async function refreshDashboard() {
+
+    if (dashboardRefreshing) {
+        return;
+    }
+
+    dashboardRefreshing = true;
+
+    try {
+
+        await loadLiveStatus();
+        await loadSummary();
+
+        console.log(
+            "Dashboard refreshed:",
+            new Date().toLocaleTimeString()
+        );
+
+    } catch (error) {
+
+        console.error(
+            "Dashboard refresh error:",
+            error
+        );
+
+    } finally {
+
+        dashboardRefreshing = false;
+
+        setTimeout(
+            refreshDashboard,
+            167
+        );
+
+    }
+}
+
+refreshDashboard();
+
+</script>
+
+</body>
+</html>

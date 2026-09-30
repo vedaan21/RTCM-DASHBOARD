@@ -1,0 +1,947 @@
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+
+from pathlib import Path
+import io
+import re
+
+from pyrtcm import RTCMReader, RTCM_DATA_FIELDS, datadesc
+
+
+app = FastAPI(title="RTCM Dashboard API")
+
+
+# =========================================================
+# CORS
+# =========================================================
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# =========================================================
+# PATHS
+# =========================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+RECORDINGS_DIR = BASE_DIR / "recordings"
+
+RECORDING_FILE = RECORDINGS_DIR / "rtcm_test_2026-09-22.bin"
+
+
+# =========================================================
+# RTCM MESSAGE DESCRIPTIONS
+# =========================================================
+
+MESSAGE_DESCRIPTIONS = {
+    1005: "Stationary RTK reference station — ARP coordinates",
+    1006: "Stationary RTK reference station — ARP with antenna height",
+    1007: "Antenna descriptor",
+    1008: "Antenna descriptor and serial number",
+    1019: "GPS broadcast ephemeris",
+    1020: "GLONASS broadcast ephemeris",
+    1029: "Unicode text string",
+    1032: "GLONASS network RTK residuals",
+    1033: "Receiver and antenna descriptor",
+    1042: "BeiDou broadcast ephemeris",
+    1046: "Galileo broadcast ephemeris",
+
+    1071: "GPS MSM1 observation",
+    1072: "GPS MSM2 observation",
+    1073: "GPS MSM3 observation",
+    1074: "GPS MSM4 observation",
+    1075: "GPS MSM5 observation",
+    1076: "GPS MSM6 observation",
+    1077: "GPS MSM7 observation",
+
+    1081: "GLONASS MSM1 observation",
+    1082: "GLONASS MSM2 observation",
+    1083: "GLONASS MSM3 observation",
+    1084: "GLONASS MSM4 observation",
+    1085: "GLONASS MSM5 observation",
+    1086: "GLONASS MSM6 observation",
+    1087: "GLONASS MSM7 observation",
+
+    1091: "Galileo MSM1 observation",
+    1092: "Galileo MSM2 observation",
+    1093: "Galileo MSM3 observation",
+    1094: "Galileo MSM4 observation",
+    1095: "Galileo MSM5 observation",
+    1096: "Galileo MSM6 observation",
+    1097: "Galileo MSM7 observation",
+
+    1121: "BeiDou MSM1 observation",
+    1122: "BeiDou MSM2 observation",
+    1123: "BeiDou MSM3 observation",
+    1124: "BeiDou MSM4 observation",
+    1125: "BeiDou MSM5 observation",
+    1126: "BeiDou MSM6 observation",
+    1127: "BeiDou MSM7 observation",
+}
+
+
+# =========================================================
+# VERIFIED FIELD NAMES
+# =========================================================
+
+VERIFIED_NAMES = {
+
+    "DF001_7": "Reserved Field",
+
+    "DF002": "Message Number",
+    "DF003": "Reference Station ID",
+    "DF004": "GNSS Epoch Time",
+
+    "DF393": "MSM Multiple Message Indicator",
+
+    "DF409": "Issue of Data Station",
+
+    "DF411": "Clock Steering Indicator",
+    "DF412": "External Clock Indicator",
+
+    "DF417": "GNSS Smoothing Type Indicator",
+    "DF418": "GNSS Smoothing Interval",
+
+    "DF420": "Half-cycle Ambiguity Indicator",
+
+    "DF394": "GNSS Satellite Mask",
+    "DF395": "GNSS Signal Mask",
+    "DF396": "GNSS Cell Mask",
+
+    "NSat": "Number of Satellites",
+    "NSig": "Number of Signals",
+    "NCell": "Number of Cells",
+
+    "PRN": "GNSS Satellite PRN",
+    "ExtSatInfo": "Extended Satellite Information",
+
+    "DF397": "GNSS Satellite Rough Range",
+    "DF398": "GNSS Satellite Rough Range Modulo 1 ms",
+    "DF399": "GNSS Satellite Rough Phase Range Rate",
+
+    "CELLPRN": "GNSS Satellite PRN",
+    "CELLSIG": "GNSS Signal ID",
+
+    "DF400": "GNSS Signal Fine Pseudorange",
+    "DF401": "GNSS Signal Fine Phase Range",
+    "DF402": "GNSS Phase Range Lock",
+    "DF403": "GNSS Signal CNR",
+    "DF404": "GNSS Signal Fine Phase Range Rate",
+}
+
+
+# =========================================================
+# CLEAN FIELD NAME
+# =========================================================
+
+def clean_name(name):
+
+    if not name:
+        return "Unknown Field"
+
+    name = str(name).strip()
+
+    replacements = {
+        "GNSSSatellite": "GNSS Satellite",
+        "GNSSSignal": "GNSS Signal",
+        "SatellitePRN": "Satellite PRN",
+        "SignalID": "Signal ID",
+        "PhaseRange": "Phase Range",
+        "RoughRange": "Rough Range",
+        "Cellmask": "Cell Mask",
+        "CellMask": "Cell Mask",
+        "SatelliteInformation": "Satellite Information",
+        "ExtendedSatelliteInformation": "Extended Satellite Information",
+        "Multiplemessage": "Multiple Message",
+        "MultipleMessage": "Multiple Message",
+        "FinePseudorange": "Fine Pseudorange",
+        "FinePhaseRange": "Fine Phase Range",
+        "FinePhaseRangeRate": "Fine Phase Range Rate",
+        "PhaseRangeLock": "Phase Range Lock",
+    }
+
+    for old, new in replacements.items():
+        name = name.replace(old, new)
+
+    name = re.sub(
+        r"(?<=[a-z])(?=[A-Z])",
+        " ",
+        name
+    )
+
+    name = re.sub(
+        r"(?<=[A-Z])(?=[A-Z][a-z])",
+        " ",
+        name
+    )
+
+    name = re.sub(
+        r"\s+",
+        " ",
+        name
+    ).strip()
+
+    return name
+
+
+# =========================================================
+# PYRTCM DESCRIPTION
+# =========================================================
+
+def get_pyrtcm_description(field_name):
+
+    field_name = str(field_name)
+
+    # -----------------------------------------------------
+    # pyrtcm stores field definitions in RTCM_DATA_FIELDS.
+    #
+    # Important:
+    # The definition can contain the field datatype
+    # (UINT, INT, BIT, etc.) as well as the actual
+    # human-readable description.
+    #
+    # We must NOT return UINT / INT / BIT as the name.
+    # -----------------------------------------------------
+
+    try:
+
+        definition = RTCM_DATA_FIELDS.get(field_name)
+
+        if definition:
+
+            # Convert the definition to a searchable
+            # string without assuming one particular
+            # pyrtcm version's internal structure.
+            if isinstance(definition, (list, tuple)):
+
+                parts = []
+
+                for item in definition:
+
+                    if isinstance(item, str):
+
+                        item = item.strip()
+
+                        if item:
+                            parts.append(item)
+
+                    elif isinstance(item, (list, tuple)):
+
+                        for subitem in item:
+
+                            if isinstance(subitem, str):
+
+                                subitem = subitem.strip()
+
+                                if subitem:
+                                    parts.append(subitem)
+
+                # Remove obvious datatype labels and
+                # numeric-only entries.
+                ignored = {
+                    "UINT",
+                    "INT",
+                    "BIT",
+                    "STR",
+                    "CHAR",
+                    "FLOAT",
+                    "BOOL",
+                    "BYTES"
+                }
+
+                candidates = [
+                    item
+                    for item in parts
+                    if item.upper() not in ignored
+                    and not item.isdigit()
+                ]
+
+                if candidates:
+
+                    # Prefer the longest descriptive text.
+                    candidates.sort(
+                        key=len,
+                        reverse=True
+                    )
+
+                    return clean_name(
+                        candidates[0]
+                    )
+
+            elif isinstance(definition, str):
+
+                definition = definition.strip()
+
+                if (
+                    definition
+                    and definition.upper()
+                    not in {
+                        "UINT",
+                        "INT",
+                        "BIT",
+                        "STR",
+                        "CHAR",
+                        "FLOAT",
+                        "BOOL",
+                        "BYTES"
+                    }
+                    and not definition.isdigit()
+                ):
+
+                    return clean_name(
+                        definition
+                    )
+
+    except Exception as e:
+
+        print(
+            "PYRTCM FIELD DESCRIPTION ERROR:",
+            repr(e)
+        )
+
+    # -----------------------------------------------------
+    # Fallback to pyrtcm datadesc().
+    # -----------------------------------------------------
+
+    try:
+
+        result = datadesc(field_name)
+
+        if result:
+
+            result = str(result).strip()
+
+            if (
+                result
+                and result.upper()
+                not in {
+                    "UINT",
+                    "INT",
+                    "BIT",
+                    "STR",
+                    "CHAR",
+                    "FLOAT",
+                    "BOOL",
+                    "BYTES"
+                }
+                and not result.isdigit()
+            ):
+
+                return clean_name(
+                    result
+                )
+
+    except Exception:
+        pass
+
+    return None
+
+
+# =========================================================
+# FIELD NAME RESOLUTION
+# =========================================================
+
+def resolve_field_name(field_name):
+
+    field_name = str(field_name)
+
+    if field_name in VERIFIED_NAMES:
+        return VERIFIED_NAMES[field_name]
+
+    base_name = re.sub(
+        r"_\d+$",
+        "",
+        field_name
+    )
+
+    if base_name in VERIFIED_NAMES:
+        return VERIFIED_NAMES[base_name]
+
+    description = get_pyrtcm_description(field_name)
+
+    if description:
+        return description
+
+    if base_name != field_name:
+
+        description = get_pyrtcm_description(base_name)
+
+        if description:
+            return description
+
+    return clean_name(field_name)
+
+
+# =========================================================
+# CRC-24Q
+# =========================================================
+
+def crc24q(data):
+
+    crc = 0
+
+    for byte in data:
+
+        crc ^= byte << 16
+
+        for _ in range(8):
+
+            crc <<= 1
+
+            if crc & 0x1000000:
+                crc ^= 0x1864CFB
+
+            crc &= 0xFFFFFF
+
+    return crc
+
+
+def check_crc(frame):
+
+    if len(frame) < 6:
+        return False
+
+    received_crc = int.from_bytes(
+        frame[-3:],
+        byteorder="big"
+    )
+
+    calculated_crc = crc24q(
+        frame[:-3]
+    )
+
+    return received_crc == calculated_crc
+
+
+# =========================================================
+# READ RTCM FRAMES
+# =========================================================
+
+def read_rtcm_frames(file_path):
+
+    if not file_path.exists():
+
+        raise FileNotFoundError(
+            f"Recording not found: {file_path}"
+        )
+
+    data = file_path.read_bytes()
+
+    frames = []
+
+    i = 0
+
+    while i < len(data):
+
+        if data[i] != 0xD3:
+
+            i += 1
+            continue
+
+        if i + 3 > len(data):
+            break
+
+        payload_length = (
+            ((data[i + 1] & 0x03) << 8)
+            | data[i + 2]
+        )
+
+        frame_length = (
+            3
+            + payload_length
+            + 3
+        )
+
+        if i + frame_length > len(data):
+            break
+
+        frame = data[
+            i:i + frame_length
+        ]
+
+        frames.append(frame)
+
+        i += frame_length
+
+    return frames
+
+
+# =========================================================
+# GET MESSAGE TYPE
+# =========================================================
+
+def get_message_type(frame):
+
+    if len(frame) < 6:
+        return None
+
+    payload = frame[3:-3]
+
+    if len(payload) < 2:
+        return None
+
+    return (
+        (payload[0] << 4)
+        | (payload[1] >> 4)
+    )
+
+
+# =========================================================
+# PYRTCM DECODE
+# =========================================================
+
+def decode_frame(frame):
+
+    try:
+
+        stream = io.BytesIO(frame)
+
+        reader = RTCMReader(
+            stream,
+            validate=1,
+            quitonerror=1,
+            labelmsm=1,
+            parsed=1
+        )
+
+        result = next(iter(reader), None)
+
+        if result is None:
+            return None
+
+        raw_data, parsed_data = result
+
+        return parsed_data
+
+    except Exception as e:
+
+        print(
+            "PYRTCM DECODE ERROR:",
+            repr(e)
+        )
+
+        return None
+
+
+# =========================================================
+# CONVERT VALUE FOR JSON
+# =========================================================
+
+def make_json_safe(value):
+
+    if value is None:
+        return None
+
+    if isinstance(value, bytes):
+        return value.hex().upper()
+
+    if isinstance(value, (str, int, float, bool)):
+        return value
+
+    if isinstance(value, (list, tuple)):
+
+        return [
+            make_json_safe(item)
+            for item in value
+        ]
+
+    if isinstance(value, dict):
+
+        return {
+            str(key): make_json_safe(item)
+            for key, item in value.items()
+        }
+
+    return str(value)
+
+
+# =========================================================
+# FIELD METADATA
+# =========================================================
+
+def get_field_metadata(field_name):
+
+    base_name = re.sub(
+        r"_\\d+$",
+        "",
+        str(field_name)
+    )
+
+    definition = (
+        RTCM_DATA_FIELDS.get(str(field_name))
+        or RTCM_DATA_FIELDS.get(base_name)
+    )
+
+    result = {
+        "type": None,
+        "bits": None,
+        "scale": None,
+        "unit": "—"
+    }
+
+    if isinstance(definition, (list, tuple)):
+
+        if len(definition) > 0:
+            result["type"] = definition[0]
+
+        if len(definition) > 1:
+            result["bits"] = definition[1]
+
+        if len(definition) > 2:
+            result["scale"] = definition[2]
+
+    # Known RTCM physical units.
+    # These are based on the RTCM field meaning, not the
+    # old BIT/INT datatype labels.
+    name = resolve_field_name(field_name).lower()
+
+    if any(x in name for x in [
+        "pseudorange",
+        "phase range",
+        "range-rate",
+        "rough range",
+        "antenna height",
+        "ecef x",
+        "ecef y",
+        "ecef z",
+        "crs",
+        "crc"
+    ]):
+        result["unit"] = "m"
+
+    elif any(x in name for x in [
+        "cnr",
+        "carrier-to-noise"
+    ]):
+        result["unit"] = "dB-Hz"
+
+    elif "eccentricity" in name:
+        result["unit"] = "—"
+
+    elif any(x in name for x in [
+        "idot",
+        "omega dot",
+        "omegadot"
+    ]):
+        result["unit"] = "rad/s"
+
+    elif any(x in name for x in [
+        "inclination",
+        "argument of perigee",
+        "mean anomaly",
+        "longitude of ascending node"
+    ]):
+        result["unit"] = "rad"
+
+    elif "semi-major axis" in name:
+        result["unit"] = "m"
+
+    elif "frequency" in name:
+        result["unit"] = "Hz"
+
+    elif "time" in name or "epoch" in name:
+        result["unit"] = "s"
+
+    return result
+
+
+# =========================================================
+# EXTRACT PYRTCM FIELDS
+# =========================================================
+
+def parsed_to_fields(parsed):
+
+    fields = []
+
+    if parsed is None:
+        return fields
+
+    # -----------------------------------------------------
+    # IMPORTANT:
+    # pyrtcm stores decoded RTCM fields directly inside
+    # vars(parsed), for example:
+    #
+    # DF002
+    # DF003
+    # DF004
+    # DF397_01
+    # DF400_01
+    # DF403_01
+    # PRN_01
+    # CELLPRN_01
+    # CELLSIG_01
+    #
+    # This is the exact structure confirmed by our
+    # diagnostic test.
+    # -----------------------------------------------------
+
+    try:
+
+        parsed_values = vars(parsed)
+
+    except Exception as e:
+
+        print(
+            "FIELD EXTRACTION ERROR:",
+            repr(e)
+        )
+
+        return fields
+
+    for key, value in parsed_values.items():
+
+        # Skip private/internal pyrtcm data
+        if str(key).startswith("_"):
+            continue
+
+        # Skip helper properties
+        if key in {
+            "identity",
+            "ismsm",
+            "payload",
+            "serialize",
+        }:
+            continue
+
+        if value is None:
+            continue
+
+        safe_value = make_json_safe(value)
+
+        metadata = get_field_metadata(key)
+
+        fields.append({
+            "field": str(key),
+            "name": resolve_field_name(key),
+            "value": safe_value,
+            "type": metadata["type"],
+            "bits": metadata["bits"],
+            "scale": metadata["scale"],
+            "unit": metadata["unit"]
+        })
+
+    return fields
+
+
+# =========================================================
+# LIST AVAILABLE MESSAGES
+# =========================================================
+
+@app.get("/api/rtcm/messages")
+def list_messages():
+
+    if not RECORDING_FILE.exists():
+
+        raise HTTPException(
+            status_code=404,
+            detail="Recording file not found"
+        )
+
+    frames = read_rtcm_frames(
+        RECORDING_FILE
+    )
+
+    counts = {}
+
+    for frame in frames:
+
+        message_type = get_message_type(frame)
+
+        if message_type is None:
+            continue
+
+        counts[message_type] = (
+            counts.get(message_type, 0) + 1
+        )
+
+    messages = []
+
+    for message_type in sorted(counts):
+
+        messages.append({
+            "message_type": message_type,
+            "description": MESSAGE_DESCRIPTIONS.get(
+                message_type,
+                "Unknown RTCM message"
+            ),
+            "count": counts[message_type]
+        })
+
+    return {
+        "recording": RECORDING_FILE.name,
+        "total_frames": len(frames),
+        "messages": messages
+    }
+
+
+# =========================================================
+# GET SPECIFIC MESSAGE
+# =========================================================
+
+@app.get("/api/rtcm/message/{message_type}")
+def get_message(message_type: int):
+
+    if not RECORDING_FILE.exists():
+
+        raise HTTPException(
+            status_code=404,
+            detail="Recording file not found"
+        )
+
+    frames = read_rtcm_frames(
+        RECORDING_FILE
+    )
+
+    matching_frame = None
+
+    for frame in frames:
+
+        current_type = get_message_type(frame)
+
+        if current_type == message_type:
+
+            matching_frame = frame
+            break
+
+    if matching_frame is None:
+
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"RTCM message "
+                f"{message_type} not found"
+            )
+        )
+
+    crc_valid = check_crc(
+        matching_frame
+    )
+
+    parsed = decode_frame(
+        matching_frame
+    )
+
+    fields = parsed_to_fields(
+        parsed
+    )
+
+    return {
+        "message_type": message_type,
+
+        "description": MESSAGE_DESCRIPTIONS.get(
+            message_type,
+            "Unknown RTCM message"
+        ),
+
+        "raw_size": len(matching_frame),
+
+        "crc": (
+            "VALID"
+            if crc_valid
+            else "INVALID"
+        ),
+
+        "decoder": "pyrtcm",
+
+        "raw_hex": matching_frame.hex().upper(),
+
+        "decoded_field_count": len(fields),
+
+        "fields": fields
+    }
+
+
+# =========================================================
+# RECORDING INFO
+# =========================================================
+
+@app.get("/api/recording")
+def recording_info():
+
+    if not RECORDING_FILE.exists():
+
+        raise HTTPException(
+            status_code=404,
+            detail="Recording file not found"
+        )
+
+    frames = read_rtcm_frames(
+        RECORDING_FILE
+    )
+
+    counts = {}
+
+    crc_errors = 0
+    total_bytes = 0
+
+    for frame in frames:
+
+        message_type = get_message_type(frame)
+
+        if message_type is not None:
+
+            counts[message_type] = (
+                counts.get(message_type, 0) + 1
+            )
+
+        total_bytes += len(frame)
+
+        if not check_crc(frame):
+            crc_errors += 1
+
+    return {
+        "file": RECORDING_FILE.name,
+
+        "size_bytes":
+            RECORDING_FILE.stat().st_size,
+
+        "frame_count":
+            len(frames),
+
+        "message_count":
+            len(counts),
+
+        "crc_errors":
+            crc_errors,
+
+        "total_frame_bytes":
+            total_bytes,
+
+        "message_counts":
+            counts
+    }
+
+
+# =========================================================
+# HEALTH CHECK
+# =========================================================
+
+@app.get("/api/health")
+def health():
+
+    return {
+        "status": "OK",
+        "decoder": "pyrtcm",
+        "recording_available":
+            RECORDING_FILE.exists()
+    }
+
+
+# =========================================================
+# ROOT
+# =========================================================
+
+@app.get("/")
+def root():
+
+    return {
+        "name": "RTCM Dashboard API",
+        "status": "running",
+        "decoder": "pyrtcm",
+        "recording": RECORDING_FILE.name
+    }
