@@ -817,9 +817,20 @@ def load_history_cache(path):
 
 def write_history_cache(path, cache):
     cache_path = history_cache_path(path)
-    temp_path = cache_path.with_suffix(".json.tmp")
-    temp_path.write_text(json.dumps(cache, separators=(",", ":")))
-    temp_path.replace(cache_path)
+    temp_path = cache_path.with_name(
+        f"{cache_path.name}.{id(cache)}.tmp"
+    )
+
+    try:
+        temp_path.write_text(
+            json.dumps(cache, separators=(",", ":"))
+        )
+        temp_path.replace(cache_path)
+    finally:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
 
 
 def build_history_cache(path):
