@@ -1,15 +1,14 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from threading import Thread, Lock
 import io
 import re
 import time
 
 from pyrtcm import RTCMReader, RTCM_DATA_FIELDS, datadesc
-
 from backend.ntrip_client import NTRIPClient
 
 
@@ -55,7 +54,6 @@ MESSAGE_DESCRIPTIONS = {
     1032: "GLONASS network RTK residuals",
     1033: "Receiver and antenna descriptor",
     1042: "BeiDou broadcast ephemeris",
-    1044: "QZSS broadcast ephemeris",
     1046: "Galileo broadcast ephemeris",
 
     1071: "GPS MSM1 observation",
@@ -97,30 +95,43 @@ MESSAGE_DESCRIPTIONS = {
 # =========================================================
 
 VERIFIED_NAMES = {
+
     "DF001_7": "Reserved Field",
+
     "DF002": "Message Number",
     "DF003": "Reference Station ID",
     "DF004": "GNSS Epoch Time",
+
     "DF393": "MSM Multiple Message Indicator",
+
     "DF409": "Issue of Data Station",
+
     "DF411": "Clock Steering Indicator",
     "DF412": "External Clock Indicator",
+
     "DF417": "GNSS Smoothing Type Indicator",
     "DF418": "GNSS Smoothing Interval",
+
     "DF420": "Half-cycle Ambiguity Indicator",
+
     "DF394": "GNSS Satellite Mask",
     "DF395": "GNSS Signal Mask",
     "DF396": "GNSS Cell Mask",
+
     "NSat": "Number of Satellites",
     "NSig": "Number of Signals",
     "NCell": "Number of Cells",
+
     "PRN": "GNSS Satellite PRN",
     "ExtSatInfo": "Extended Satellite Information",
+
     "DF397": "GNSS Satellite Rough Range",
     "DF398": "GNSS Satellite Rough Range Modulo 1 ms",
     "DF399": "GNSS Satellite Rough Phase Range Rate",
+
     "CELLPRN": "GNSS Satellite PRN",
     "CELLSIG": "GNSS Signal ID",
+
     "DF400": "GNSS Signal Fine Pseudorange",
     "DF401": "GNSS Signal Fine Phase Range",
     "DF402": "GNSS Phase Range Lock",
@@ -130,10 +141,11 @@ VERIFIED_NAMES = {
 
 
 # =========================================================
-# FIELD HELPERS
+# CLEAN FIELD NAME
 # =========================================================
 
 def clean_name(name):
+
     if not name:
         return "Unknown Field"
 
@@ -161,81 +173,69 @@ def clean_name(name):
     for old, new in replacements.items():
         name = name.replace(old, new)
 
-    name = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name)
-    name = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", name)
-    name = re.sub(r"\s+", " ", name).strip()
+    name = re.sub(
+        r"(?<=[a-z])(?=[A-Z])",
+        " ",
+        name
+    )
+
+    name = re.sub(
+        r"(?<=[A-Z])(?=[A-Z][a-z])",
+        " ",
+        name
+    )
+
+    name = re.sub(
+        r"\s+",
+        " ",
+        name
+    ).strip()
 
     return name
 
 
+# =========================================================
+# PYRTCM DESCRIPTION
+# =========================================================
+
 def get_pyrtcm_description(field_name):
-    field_name = str(field_name)
 
     try:
+
         definition = RTCM_DATA_FIELDS.get(field_name)
 
         if definition:
+
             if isinstance(definition, (list, tuple)):
-                parts = []
 
                 for item in definition:
+
                     if isinstance(item, str):
+
                         item = item.strip()
-                        if item:
-                            parts.append(item)
 
-                    elif isinstance(item, (list, tuple)):
-                        for subitem in item:
-                            if isinstance(subitem, str):
-                                subitem = subitem.strip()
-                                if subitem:
-                                    parts.append(subitem)
-
-                ignored = {
-                    "UINT", "INT", "BIT", "STR",
-                    "CHAR", "FLOAT", "BOOL", "BYTES"
-                }
-
-                candidates = [
-                    item for item in parts
-                    if item.upper() not in ignored
-                    and not item.isdigit()
-                ]
-
-                if candidates:
-                    candidates.sort(key=len, reverse=True)
-                    return clean_name(candidates[0])
+                        if item and not item.isdigit():
+                            return clean_name(item)
 
             elif isinstance(definition, str):
+
                 definition = definition.strip()
 
-                if (
-                    definition
-                    and definition.upper() not in {
-                        "UINT", "INT", "BIT", "STR",
-                        "CHAR", "FLOAT", "BOOL", "BYTES"
-                    }
-                    and not definition.isdigit()
-                ):
+                if definition and not definition.isdigit():
                     return clean_name(definition)
 
     except Exception:
         pass
 
     try:
+
         result = datadesc(field_name)
 
         if result:
+
             result = str(result).strip()
 
-            if (
-                result
-                and result.upper() not in {
-                    "UINT", "INT", "BIT", "STR",
-                    "CHAR", "FLOAT", "BOOL", "BYTES"
-                }
-                and not result.isdigit()
-            ):
+            if result and not result.isdigit():
                 return clean_name(result)
 
     except Exception:
@@ -244,13 +244,22 @@ def get_pyrtcm_description(field_name):
     return None
 
 
+# =========================================================
+# FIELD NAME RESOLUTION
+# =========================================================
+
 def resolve_field_name(field_name):
+
     field_name = str(field_name)
 
     if field_name in VERIFIED_NAMES:
         return VERIFIED_NAMES[field_name]
 
-    base_name = re.sub(r"_\d+$", "", field_name)
+    base_name = re.sub(
+        r"_\d+$",
+        "",
+        field_name
+    )
 
     if base_name in VERIFIED_NAMES:
         return VERIFIED_NAMES[base_name]
@@ -261,6 +270,7 @@ def resolve_field_name(field_name):
         return description
 
     if base_name != field_name:
+
         description = get_pyrtcm_description(base_name)
 
         if description:
@@ -269,111 +279,20 @@ def resolve_field_name(field_name):
     return clean_name(field_name)
 
 
-def make_json_safe(value):
-    if value is None:
-        return None
-
-    if isinstance(value, bytes):
-        return value.hex().upper()
-
-    if isinstance(value, (str, int, float, bool)):
-        return value
-
-    if isinstance(value, (list, tuple)):
-        return [make_json_safe(item) for item in value]
-
-    if isinstance(value, dict):
-        return {
-            str(key): make_json_safe(item)
-            for key, item in value.items()
-        }
-
-    return str(value)
-
-
-def get_field_metadata(field_name):
-    base_name = re.sub(r"_\d+$", "", str(field_name))
-
-    definition = (
-        RTCM_DATA_FIELDS.get(str(field_name))
-        or RTCM_DATA_FIELDS.get(base_name)
-    )
-
-    result = {
-        "type": None,
-        "bits": None,
-        "scale": None,
-        "unit": "—"
-    }
-
-    if isinstance(definition, (list, tuple)):
-        if len(definition) > 0:
-            result["type"] = definition[0]
-
-        if len(definition) > 1:
-            result["bits"] = definition[1]
-
-        if len(definition) > 2:
-            result["scale"] = definition[2]
-
-    name = resolve_field_name(field_name).lower()
-
-    if any(x in name for x in [
-        "pseudorange",
-        "phase range",
-        "range-rate",
-        "rough range",
-        "antenna height",
-        "ecef x",
-        "ecef y",
-        "ecef z",
-    ]):
-        result["unit"] = "m"
-
-    elif any(x in name for x in [
-        "cnr",
-        "carrier-to-noise"
-    ]):
-        result["unit"] = "dB-Hz"
-
-    elif any(x in name for x in [
-        "idot",
-        "omega dot",
-        "omegadot"
-    ]):
-        result["unit"] = "rad/s"
-
-    elif any(x in name for x in [
-        "inclination",
-        "argument of perigee",
-        "mean anomaly",
-        "longitude of ascending node"
-    ]):
-        result["unit"] = "rad"
-
-    elif "semi-major axis" in name:
-        result["unit"] = "m"
-
-    elif "frequency" in name:
-        result["unit"] = "Hz"
-
-    elif "time" in name or "epoch" in name:
-        result["unit"] = "s"
-
-    return result
-
-
 # =========================================================
-# RTCM CORE
+# CRC-24Q
 # =========================================================
 
 def crc24q(data):
+
     crc = 0
 
     for byte in data:
+
         crc ^= byte << 16
 
         for _ in range(8):
+
             crc <<= 1
 
             if crc & 0x1000000:
@@ -385,16 +304,81 @@ def crc24q(data):
 
 
 def check_crc(frame):
+
     if len(frame) < 6:
         return False
 
-    received_crc = int.from_bytes(frame[-3:], "big")
-    calculated_crc = crc24q(frame[:-3])
+    received_crc = int.from_bytes(
+        frame[-3:],
+        byteorder="big"
+    )
+
+    calculated_crc = crc24q(
+        frame[:-3]
+    )
 
     return received_crc == calculated_crc
 
 
+# =========================================================
+# READ RTCM FRAMES
+# =========================================================
+
+def read_rtcm_frames(file_path):
+
+    if not file_path.exists():
+
+        raise FileNotFoundError(
+            f"Recording not found: {file_path}"
+        )
+
+    data = file_path.read_bytes()
+
+    frames = []
+
+    i = 0
+
+    while i < len(data):
+
+        if data[i] != 0xD3:
+
+            i += 1
+            continue
+
+        if i + 3 > len(data):
+            break
+
+        payload_length = (
+            ((data[i + 1] & 0x03) << 8)
+            | data[i + 2]
+        )
+
+        frame_length = (
+            3
+            + payload_length
+            + 3
+        )
+
+        if i + frame_length > len(data):
+            break
+
+        frame = data[
+            i:i + frame_length
+        ]
+
+        frames.append(frame)
+
+        i += frame_length
+
+    return frames
+
+
+# =========================================================
+# GET MESSAGE TYPE
+# =========================================================
+
 def get_message_type(frame):
+
     if len(frame) < 6:
         return None
 
@@ -403,42 +387,20 @@ def get_message_type(frame):
     if len(payload) < 2:
         return None
 
-    return (payload[0] << 4) | (payload[1] >> 4)
+    return (
+        (payload[0] << 4)
+        | (payload[1] >> 4)
+    )
 
 
-def extract_frames(buffer):
-    frames = []
-    position = 0
-
-    while True:
-        start = buffer.find(b"\xD3", position)
-
-        if start == -1:
-            return frames, buffer[-2:]
-
-        if len(buffer) - start < 3:
-            return frames, buffer[start:]
-
-        payload_length = (
-            ((buffer[start + 1] & 0x03) << 8)
-            | buffer[start + 2]
-        )
-
-        frame_length = 3 + payload_length + 3
-
-        if len(buffer) - start < frame_length:
-            return frames, buffer[start:]
-
-        frame = buffer[start:start + frame_length]
-
-        if check_crc(frame):
-            frames.append(frame)
-
-        position = start + frame_length
-
+# =========================================================
+# PYRTCM DECODE
+# =========================================================
 
 def decode_frame(frame):
+
     try:
+
         stream = io.BytesIO(frame)
 
         reader = RTCMReader(
@@ -455,27 +417,101 @@ def decode_frame(frame):
             return None
 
         raw_data, parsed_data = result
+
         return parsed_data
 
-    except Exception:
+    except Exception as e:
+
+        print(
+            "PYRTCM DECODE ERROR:",
+            repr(e)
+        )
+
         return None
 
 
-def parsed_to_fields(parsed):
+# =========================================================
+# CONVERT VALUE FOR JSON
+# =========================================================
+
+def make_json_safe(value):
+
+    if value is None:
+        return None
+
+    if isinstance(value, bytes):
+        return value.hex().upper()
+
+    if isinstance(value, (str, int, float, bool)):
+        return value
+
+    if isinstance(value, (list, tuple)):
+
+        return [
+            make_json_safe(item)
+            for item in value
+        ]
+
+    if isinstance(value, dict):
+
+        return {
+            str(key): make_json_safe(item)
+            for key, item in value.items()
+        }
+
+    return str(value)
+
+
+# =========================================================
+# EXTRACT PYRTCM FIELDS
+# =========================================================
+
+def parsed_to_fields(parsed, gps_week=None):
+
     fields = []
 
     if parsed is None:
         return fields
 
+    # -----------------------------------------------------
+    # IMPORTANT:
+    # pyrtcm stores decoded RTCM fields directly inside
+    # vars(parsed), for example:
+    #
+    # DF002
+    # DF003
+    # DF004
+    # DF397_01
+    # DF400_01
+    # DF403_01
+    # PRN_01
+    # CELLPRN_01
+    # CELLSIG_01
+    #
+    # This is the exact structure confirmed by our
+    # diagnostic test.
+    # -----------------------------------------------------
+
     try:
+
         parsed_values = vars(parsed)
-    except Exception:
+
+    except Exception as e:
+
+        print(
+            "FIELD EXTRACTION ERROR:",
+            repr(e)
+        )
+
         return fields
 
     for key, value in parsed_values.items():
+
+        # Skip private/internal pyrtcm data
         if str(key).startswith("_"):
             continue
 
+        # Skip helper properties
         if key in {
             "identity",
             "ismsm",
@@ -487,31 +523,166 @@ def parsed_to_fields(parsed):
         if value is None:
             continue
 
-        metadata = get_field_metadata(key)
+        safe_value = make_json_safe(value)
 
         fields.append({
             "field": str(key),
             "name": resolve_field_name(key),
-            "value": make_json_safe(value),
-            "type": make_json_safe(metadata["type"]),
-            "bits": make_json_safe(metadata["bits"]),
-            "scale": make_json_safe(metadata["scale"]),
-            "unit": metadata["unit"],
+            "value": safe_value
         })
+
+    unix_epoch = get_unix_epoch_from_fields(
+        fields,
+        gps_week=gps_week
+    )
+
+    if unix_epoch is not None:
+        fields.append({
+            "field": "UNIX_EPOCH",
+            "name": "Unix Epoch Time",
+            "value": unix_epoch,
+            "type": "INT",
+            "bits": None,
+            "scale": None,
+            "unit": "s"
+        })
+
+
 
     return fields
 
 
-def read_rtcm_frames(file_path):
-    if not file_path.exists():
-        raise FileNotFoundError(
-            f"Recording not found: {file_path}"
+
+
+# =========================================================
+# GPS WEEK / UNIX EPOCH
+# =========================================================
+
+def expand_gps_week(rtcm_week):
+    """
+    Expand the 10-bit RTCM GPS week number to the
+    full GPS week number using the current GPS week.
+    """
+
+    gps_epoch = datetime(
+        1980,
+        1,
+        6,
+        tzinfo=timezone.utc
+    )
+
+    now = datetime.now(timezone.utc)
+
+    current_week = int(
+        (now - gps_epoch).total_seconds()
+        // (7 * 86400)
+    )
+
+    candidates = [
+        int(rtcm_week) + (1024 * offset)
+        for offset in range(-3, 4)
+    ]
+
+    return min(
+        candidates,
+        key=lambda week: abs(week - current_week)
+    )
+
+
+def get_unix_epoch_from_fields(fields, gps_week=None):
+    """
+    Convert supported RTCM GNSS time-of-week fields
+    to Unix Epoch seconds.
+
+    Supported:
+      DF004 - GPS GNSS Epoch Time
+      DF248 - Galileo Epoch Time (TOW)
+      DF427 - BeiDou Epoch Time (TOW)
+
+    A GPS week is required because these fields contain
+    time-of-week, not an absolute Unix timestamp.
+    """
+
+    epoch_ms = None
+    system = None
+
+    for field in fields:
+        field_name = str(
+            field.get("name", "")
+        ).lower()
+
+        field_key = str(
+            field.get("field", "")
         )
 
-    data = file_path.read_bytes()
-    frames, _ = extract_frames(data)
+        if (
+            field_key == "DF004"
+            or "gnss epoch time" in field_name
+        ):
+            epoch_ms = field.get("value")
+            system = "GPS"
+            break
 
-    return frames
+        if (
+            field_key == "DF248"
+            or "galileo epoch time" in field_name
+        ):
+            epoch_ms = field.get("value")
+            system = "GALILEO"
+            break
+
+        if (
+            field_key == "DF427"
+            or "bei dou epoch time" in field_name
+        ):
+            epoch_ms = field.get("value")
+            system = "BEIDOU"
+            break
+
+    if epoch_ms is None or gps_week is None:
+        return None
+
+    try:
+        tow_seconds = float(epoch_ms) / 1000.0
+
+        gps_epoch = datetime(
+            1980,
+            1,
+            6,
+            tzinfo=timezone.utc
+        )
+
+        gps_seconds = (
+            int(gps_week) * 7 * 86400
+            + tow_seconds
+        )
+
+        gps_datetime = (
+            gps_epoch
+            + timedelta(seconds=gps_seconds)
+        )
+
+        # GPS time is ahead of UTC by 18 seconds.
+        utc_datetime = (
+            gps_datetime
+            - timedelta(seconds=18)
+        )
+
+        # BeiDou time is ahead of UTC by 14 seconds.
+        if system == "BEIDOU":
+            utc_datetime += timedelta(seconds=14)
+
+        return int(
+            utc_datetime.timestamp()
+        )
+
+    except (
+        TypeError,
+        ValueError,
+        OverflowError
+    ):
+        return None
+
 
 
 # =========================================================
@@ -538,6 +709,7 @@ live_state = {
     "message_counts": {},
     "message_last_seen": {},
     "message_bytes": {},
+    "message_latest": {},
     "last_message_type": None,
     "last_message_hex": "",
     "last_fields": [],
@@ -568,9 +740,11 @@ def reset_live_state():
             "message_counts": {},
             "message_last_seen": {},
             "message_bytes": {},
+            "message_latest": {},
             "last_message_type": None,
             "last_message_hex": "",
             "last_fields": [],
+            "gps_week": None,
             "error": None,
         })
 
@@ -582,7 +756,24 @@ def update_live_frame(frame):
         return
 
     now = datetime.utcnow().isoformat()
+    crc_valid = check_crc(frame)
+
+    if not crc_valid:
+        with live_lock:
+            live_state["crc_errors"] += 1
+        return
+
     parsed = decode_frame(frame)
+
+    if parsed is not None and hasattr(parsed, "DF076"):
+        try:
+            live_state["gps_week"] = expand_gps_week(
+                int(getattr(parsed, "DF076"))
+            )
+        except (TypeError, ValueError):
+            pass
+
+    gps_week = live_state.get("gps_week")
 
     with live_lock:
         live_state["valid_frames"] += 1
@@ -606,13 +797,10 @@ def update_live_frame(frame):
         decode_status = "INVALID"
 
         if parsed is not None:
-            fields = parsed_to_fields(parsed)
+            fields = parsed_to_fields(parsed, gps_week=gps_week)
             decode_status = "VALID"
         else:
             live_state["decode_errors"] += 1
-
-        if "message_latest" not in live_state:
-            live_state["message_latest"] = {}
 
         live_state["message_latest"][message_type] = {
             "raw_hex": frame.hex().upper(),
@@ -627,6 +815,7 @@ def update_live_frame(frame):
 
         if parsed is not None:
             live_state["last_fields"] = fields
+
 
 def save_recording_data(data, frames):
     with recording_lock:
@@ -742,12 +931,9 @@ def live_status():
     with live_lock:
         data = dict(live_state)
         data["message_counts"] = dict(live_state["message_counts"])
-        data["message_last_seen"] = dict(
-            live_state["message_last_seen"]
-        )
-        data["message_bytes"] = dict(
-            live_state["message_bytes"]
-        )
+        data["message_last_seen"] = dict(live_state["message_last_seen"])
+        data["message_bytes"] = dict(live_state["message_bytes"])
+        data["message_latest"] = dict(live_state["message_latest"])
 
     with recording_lock:
         data["recording"] = dict(recording_state)
@@ -765,7 +951,6 @@ def live_messages():
         counts = dict(live_state["message_counts"])
         last_seen = dict(live_state["message_last_seen"])
         message_bytes = dict(live_state["message_bytes"])
-
         total = live_state["valid_frames"]
 
     messages = []
@@ -801,7 +986,10 @@ def live_message(message_type: int):
         count = live_state["message_counts"].get(message_type, 0)
         last_seen = live_state["message_last_seen"].get(message_type)
 
-        latest = live_state.get("message_latest", {}).get(message_type, {})
+        latest = live_state.get("message_latest", {}).get(
+            message_type,
+            {}
+        )
 
         raw_hex = latest.get("raw_hex", "")
         raw_size = latest.get("raw_size", 0)
@@ -947,6 +1135,8 @@ def download_recording():
 
     path = files[0]
 
+    from fastapi.responses import FileResponse
+
     return FileResponse(
         path,
         media_type="application/octet-stream",
@@ -955,110 +1145,209 @@ def download_recording():
 
 
 # =========================================================
-# HISTORICAL RECORDING
+# LIST AVAILABLE MESSAGES
 # =========================================================
+
+@app.get("/api/history/sessions")
+def history_sessions():
+    """
+    Return all recorded RTCM sessions available in backend/recordings.
+    """
+    sessions = []
+
+    for path in sorted(
+        RECORDINGS_DIR.glob("*.bin"),
+        key=lambda item: item.stat().st_mtime,
+        reverse=True
+    ):
+        try:
+            stat = path.stat()
+
+            sessions.append({
+                "file": path.name,
+                "size_bytes": stat.st_size,
+                "modified_unix": int(stat.st_mtime),
+                "modified_utc": datetime.fromtimestamp(
+                    stat.st_mtime,
+                    tz=timezone.utc
+                ).isoformat()
+            })
+
+        except OSError:
+            continue
+
+    return {
+        "count": len(sessions),
+        "sessions": sessions
+    }
+
 
 @app.get("/api/rtcm/messages")
 def list_messages():
+
     if not RECORDING_FILE.exists():
+
         raise HTTPException(
             status_code=404,
             detail="Recording file not found"
         )
 
-    frames = read_rtcm_frames(RECORDING_FILE)
+    frames = read_rtcm_frames(
+        RECORDING_FILE
+    )
+
     counts = {}
 
     for frame in frames:
+
         message_type = get_message_type(frame)
 
-        if message_type is not None:
-            counts[message_type] = (
-                counts.get(message_type, 0) + 1
-            )
+        if message_type is None:
+            continue
+
+        counts[message_type] = (
+            counts.get(message_type, 0) + 1
+        )
 
     messages = []
 
     for message_type in sorted(counts):
+
         messages.append({
             "message_type": message_type,
             "description": MESSAGE_DESCRIPTIONS.get(
                 message_type,
                 "Unknown RTCM message"
             ),
-            "count": counts[message_type],
+            "count": counts[message_type]
         })
 
     return {
         "recording": RECORDING_FILE.name,
         "total_frames": len(frames),
-        "messages": messages,
+        "messages": messages
     }
 
 
+# =========================================================
+# GET SPECIFIC MESSAGE
+# =========================================================
+
 @app.get("/api/rtcm/message/{message_type}")
 def get_message(message_type: int):
+
     if not RECORDING_FILE.exists():
+
         raise HTTPException(
             status_code=404,
             detail="Recording file not found"
         )
 
-    frames = read_rtcm_frames(RECORDING_FILE)
+    frames = read_rtcm_frames(
+        RECORDING_FILE
+    )
+
     matching_frame = None
+    gps_week = None
 
     for frame in frames:
-        if get_message_type(frame) == message_type:
+
+        current_type = get_message_type(frame)
+
+        if current_type == 1019 and gps_week is None:
+            gps_parsed = decode_frame(frame)
+
+            if gps_parsed is not None and hasattr(gps_parsed, "DF076"):
+                try:
+                    gps_week = expand_gps_week(
+                        int(getattr(gps_parsed, "DF076"))
+                    )
+                except (TypeError, ValueError):
+                    pass
+
+        if current_type == message_type:
+
             matching_frame = frame
             break
 
     if matching_frame is None:
+
         raise HTTPException(
             status_code=404,
-            detail=f"RTCM message {message_type} not found"
+            detail=(
+                f"RTCM message "
+                f"{message_type} not found"
+            )
         )
 
-    crc_valid = check_crc(matching_frame)
-    parsed = decode_frame(matching_frame)
-    fields = parsed_to_fields(parsed)
+    crc_valid = check_crc(
+        matching_frame
+    )
+
+    parsed = decode_frame(
+        matching_frame
+    )
+
+    fields = parsed_to_fields(
+        parsed,
+        gps_week=gps_week
+    )
 
     return {
         "message_type": message_type,
+
         "description": MESSAGE_DESCRIPTIONS.get(
             message_type,
             "Unknown RTCM message"
         ),
+
         "raw_size": len(matching_frame),
-        "crc": "VALID" if crc_valid else "INVALID",
+
+        "crc": (
+            "VALID"
+            if crc_valid
+            else "INVALID"
+        ),
+
         "decoder": "pyrtcm",
+
         "raw_hex": matching_frame.hex().upper(),
+
         "decoded_field_count": len(fields),
-        "fields": fields,
+
+        "fields": fields
     }
 
 
 # =========================================================
-# RECORDING INFORMATION
+# RECORDING INFO
 # =========================================================
 
 @app.get("/api/recording")
 def recording_info():
+
     if not RECORDING_FILE.exists():
+
         raise HTTPException(
             status_code=404,
             detail="Recording file not found"
         )
 
-    frames = read_rtcm_frames(RECORDING_FILE)
+    frames = read_rtcm_frames(
+        RECORDING_FILE
+    )
 
     counts = {}
+
     crc_errors = 0
     total_bytes = 0
 
     for frame in frames:
+
         message_type = get_message_type(frame)
 
         if message_type is not None:
+
             counts[message_type] = (
                 counts.get(message_type, 0) + 1
             )
@@ -1070,26 +1359,39 @@ def recording_info():
 
     return {
         "file": RECORDING_FILE.name,
-        "size_bytes": RECORDING_FILE.stat().st_size,
-        "frame_count": len(frames),
-        "message_count": len(counts),
-        "crc_errors": crc_errors,
-        "total_frame_bytes": total_bytes,
-        "message_counts": counts,
+
+        "size_bytes":
+            RECORDING_FILE.stat().st_size,
+
+        "frame_count":
+            len(frames),
+
+        "message_count":
+            len(counts),
+
+        "crc_errors":
+            crc_errors,
+
+        "total_frame_bytes":
+            total_bytes,
+
+        "message_counts":
+            counts
     }
 
 
 # =========================================================
-# HEALTH
+# HEALTH CHECK
 # =========================================================
 
 @app.get("/api/health")
 def health():
+
     return {
         "status": "OK",
         "decoder": "pyrtcm",
-        "recording_available": RECORDING_FILE.exists(),
-        "live_stream": live_state["status"],
+        "recording_available":
+            RECORDING_FILE.exists()
     }
 
 
@@ -1099,9 +1401,11 @@ def health():
 
 @app.get("/")
 def root():
+
     return {
         "name": "RTCM Dashboard API",
         "status": "running",
         "decoder": "pyrtcm",
-        "live_stream": live_state["status"],
+        "recording": RECORDING_FILE.name
     }
+    

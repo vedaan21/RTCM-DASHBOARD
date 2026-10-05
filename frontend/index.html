@@ -606,6 +606,33 @@ th {
 
 
     <!-- =========================================
+         HISTORY
+    ========================================== -->
+
+    <div
+        id="historyCard"
+        class="card">
+
+        <h2>History</h2>
+
+        <div
+            id="historyError"
+            class="error"
+            style="display:none;">
+        </div>
+
+        <div id="historyContainer">
+
+            <div class="empty">
+                Loading recorded sessions...
+            </div>
+
+        </div>
+
+    </div>
+
+
+    <!-- =========================================
          MESSAGE DETAILS
     ========================================== -->
 
@@ -761,7 +788,7 @@ th {
 
 <script>
 
-const API_BASE = "http://127.0.0.1:8000";
+const API_BASE = "https://rtcm-dashboard-backend.onrender.com";
 
 let recording = false;
 
@@ -1318,6 +1345,196 @@ async function loadSummary() {
 
 
 /* =========================================================
+   HISTORY
+========================================================= */
+
+async function loadHistory() {
+
+    const container =
+        document.getElementById(
+            "historyContainer"
+        );
+
+    const errorBox =
+        document.getElementById(
+            "historyError"
+        );
+
+    try {
+
+        const response = await fetch(
+            API_BASE +
+            "/api/history/sessions?ts=" +
+            Date.now(),
+            { cache: "no-store" }
+        );
+
+        if (!response.ok) {
+
+            throw new Error(
+                "Backend returned " +
+                response.status
+            );
+
+        }
+
+        const data =
+            await response.json();
+
+        const sessions =
+            Array.isArray(data.sessions)
+                ? data.sessions
+                : [];
+
+        errorBox.style.display =
+            "none";
+
+        if (sessions.length === 0) {
+
+            container.innerHTML = `
+
+                <div class="empty">
+
+                    No recorded RTCM sessions found.
+
+                </div>
+
+            `;
+
+            return;
+        }
+
+        let html = `
+
+            <div class="table-wrapper">
+
+                <table>
+
+                    <thead>
+
+                        <tr>
+
+                            <th>Session</th>
+
+                            <th>Size</th>
+
+                            <th>Modified UTC</th>
+
+                            <th>Status</th>
+
+                        </tr>
+
+                    </thead>
+
+                    <tbody>
+
+        `;
+
+        for (const session of sessions) {
+
+            const size =
+                formatBytes(
+                    session.size_bytes || 0
+                );
+
+            const status =
+                Number(session.size_bytes || 0) > 0
+                    ? "AVAILABLE"
+                    : "EMPTY";
+
+            html += `
+
+                <tr>
+
+                    <td>
+
+                        <strong>
+
+                            ${escapeHtml(
+                                session.file || "Unknown"
+                            )}
+
+                        </strong>
+
+                    </td>
+
+                    <td>
+
+                        ${size}
+
+                    </td>
+
+                    <td>
+
+                        ${escapeHtml(
+                            session.modified_utc || "—"
+                        )}
+
+                    </td>
+
+                    <td>
+
+                        <span class="badge ${
+                            status === "AVAILABLE"
+                                ? "badge-green"
+                                : "badge-gray"
+                        }">
+
+                            ${status}
+
+                        </span>
+
+                    </td>
+
+                </tr>
+
+            `;
+
+        }
+
+        html += `
+
+                    </tbody>
+
+                </table>
+
+            </div>
+
+        `;
+
+        container.innerHTML =
+            html;
+
+    } catch (error) {
+
+        console.error(
+            "History error:",
+            error
+        );
+
+        errorBox.textContent =
+            "Could not load RTCM history: " +
+            error.message;
+
+        errorBox.style.display =
+            "block";
+
+        container.innerHTML = `
+
+            <div class="empty">
+
+                Unable to load recorded sessions.
+
+            </div>
+
+        `;
+
+    }
+
+}
+
+
+/* =========================================================
    MESSAGE DETAILS
 ========================================================= */
 
@@ -1859,6 +2076,7 @@ async function refreshDashboard() {
 
         await loadLiveStatus();
         await loadSummary();
+        await loadHistory();
 
         console.log(
             "Dashboard refreshed:",
