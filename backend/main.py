@@ -397,6 +397,38 @@ def get_message_type(frame):
 # PYRTCM DECODE
 # =========================================================
 
+def extract_frames(buffer):
+    frames = []
+    position = 0
+
+    while True:
+        start = buffer.find(b"\xD3", position)
+
+        if start == -1:
+            return frames, buffer[-2:]
+
+        if len(buffer) - start < 3:
+            return frames, buffer[start:]
+
+        payload_length = (
+            ((buffer[start + 1] & 0x03) << 8)
+            | buffer[start + 2]
+        )
+
+        frame_length = 3 + payload_length + 3
+
+        if len(buffer) - start < frame_length:
+            return frames, buffer[start:]
+
+        frame = buffer[start:start + frame_length]
+
+        if check_crc(frame):
+            frames.append(frame)
+
+        position = start + frame_length
+
+
+
 def decode_frame(frame):
 
     try:
