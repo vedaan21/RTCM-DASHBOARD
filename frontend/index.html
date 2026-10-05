@@ -1348,17 +1348,19 @@ async function loadSummary() {
    HISTORY
 ========================================================= */
 
+let selectedHistorySession = null;
+
 async function loadHistory() {
 
     const container =
-        document.getElementById(
-            "historyContainer"
-        );
+        document.getElementById("historyContainer");
 
     const errorBox =
-        document.getElementById(
-            "historyError"
-        );
+        document.getElementById("historyError");
+
+    if (selectedHistorySession) {
+        return;
+    }
 
     try {
 
@@ -1370,12 +1372,10 @@ async function loadHistory() {
         );
 
         if (!response.ok) {
-
             throw new Error(
                 "Backend returned " +
                 response.status
             );
-
         }
 
         const data =
@@ -1386,51 +1386,38 @@ async function loadHistory() {
                 ? data.sessions
                 : [];
 
-        errorBox.style.display =
-            "none";
+        errorBox.style.display = "none";
 
         if (sessions.length === 0) {
 
             container.innerHTML = `
-
                 <div class="empty">
-
                     No recorded RTCM sessions found.
-
                 </div>
-
             `;
 
             return;
         }
 
         let html = `
-
             <div class="table-wrapper">
-
                 <table>
-
                     <thead>
-
                         <tr>
-
                             <th>Session</th>
-
                             <th>Size</th>
-
                             <th>Modified UTC</th>
-
                             <th>Status</th>
-
+                            <th>Open</th>
                         </tr>
-
                     </thead>
-
                     <tbody>
-
         `;
 
         for (const session of sessions) {
+
+            const file =
+                session.file || "";
 
             const size =
                 formatBytes(
@@ -1442,68 +1429,62 @@ async function loadHistory() {
                     ? "AVAILABLE"
                     : "EMPTY";
 
+            const encodedFile =
+                encodeURIComponent(file);
+
             html += `
-
                 <tr>
-
                     <td>
-
                         <strong>
-
-                            ${escapeHtml(
-                                session.file || "Unknown"
-                            )}
-
+                            ${escapeHtml(file || "Unknown")}
                         </strong>
-
                     </td>
 
                     <td>
-
                         ${size}
-
                     </td>
 
                     <td>
-
                         ${escapeHtml(
                             session.modified_utc || "—"
                         )}
-
                     </td>
 
                     <td>
-
                         <span class="badge ${
                             status === "AVAILABLE"
                                 ? "badge-green"
                                 : "badge-gray"
                         }">
-
                             ${status}
-
                         </span>
-
                     </td>
 
+                    <td>
+                        ${
+                            status === "AVAILABLE"
+                                ? `
+                                    <button
+                                        type="button"
+                                        class="history-open-btn"
+                                        onclick="openHistorySession('${encodedFile}')">
+                                        Open
+                                    </button>
+                                  `
+                                : "—"
+                        }
+                    </td>
                 </tr>
-
             `;
-
         }
 
         html += `
-
                     </tbody>
-
                 </table>
-
             </div>
-
         `;
 
-        container.innerHTML =
-            html;
+        container.innerHTML = html;
 
     } catch (error) {
 
@@ -1520,17 +1501,461 @@ async function loadHistory() {
             "block";
 
         container.innerHTML = `
-
             <div class="empty">
-
                 Unable to load recorded sessions.
+            </div>
+        `;
+    }
+}
 
+
+async function openHistorySession(encodedFile) {
+
+    const container =
+        document.getElementById("historyContainer");
+
+    const errorBox =
+        document.getElementById("historyError");
+
+    const file =
+        decodeURIComponent(encodedFile);
+
+    selectedHistorySession = file;
+
+    errorBox.style.display = "none";
+
+    container.innerHTML = `
+        <div class="empty">
+            Loading history session...
+        </div>
+    `;
+
+    try {
+
+        const response = await fetch(
+            API_BASE +
+            "/api/history/session/" +
+            encodeURIComponent(file) +
+            "?ts=" +
+            Date.now(),
+            { cache: "no-store" }
+        );
+
+        if (!response.ok) {
+            throw new Error(
+                "Backend returned " +
+                response.status
+            );
+        }
+
+        const data =
+            await response.json();
+
+        const messages =
+            Array.isArray(data.messages)
+                ? data.messages
+                : [];
+
+        let html = `
+            <div style="margin-bottom:16px;">
+                <button
+                    type="button"
+                    onclick="closeHistorySession()">
+                    ← Back to Sessions
+                </button>
             </div>
 
+            <div style="margin-bottom:16px;">
+                <strong>
+                    ${escapeHtml(data.recording || file)}
+                </strong>
+
+                <div class="status-sub">
+                    ${data.total_frames || 0} RTCM frames
+                </div>
+            </div>
         `;
 
-    }
+        if (messages.length === 0) {
 
+            html += `
+                <div class="empty">
+                    No valid RTCM message types found in this session.
+                </div>
+            `;
+
+        } else {
+
+            html += `
+                <div class="table-wrapper">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Message Type</th>
+                                <th>Description</th>
+                                <th>Count</th>
+                                <th>Open</th>
+                            </tr>
+                        </thead>
+
+                        <tbody>
+            `;
+
+            for (const message of messages) {
+
+                const messageType =
+                    Number(message.message_type);
+
+                html += `
+                    <tr>
+                        <td>
+                            <strong>
+                                RTCM ${escapeHtml(
+                                    String(messageType)
+                                )}
+                            </strong>
+                        </td>
+
+                        <td>
+                            ${escapeHtml(
+                                message.description ||
+                                "Unknown RTCM message"
+                            )}
+                        </td>
+
+                        <td>
+                            ${Number(message.count || 0)}
+                        </td>
+
+                        <td>
+                            <button
+                                type="button"
+                                class="history-open-btn"
+                                onclick="openHistoryMessage(
+                                    '${encodeURIComponent(file)}',
+                                    ${messageType}
+                                )">
+                                Open
+                            </button>
+                        </td>
+                    </tr>
+                `;
+            }
+
+            html += `
+                        </tbody>
+                    </table>
+                </div>
+            `;
+        }
+
+        container.innerHTML = html;
+
+    } catch (error) {
+
+        console.error(
+            "History session error:",
+            error
+        );
+
+        errorBox.textContent =
+            "Could not open history session: " +
+            error.message;
+
+        errorBox.style.display =
+            "block";
+
+        container.innerHTML = `
+            <div class="empty">
+                Unable to open this recording.
+            </div>
+
+            <div style="margin-top:16px;">
+                <button
+                    type="button"
+                    onclick="closeHistorySession()">
+                    ← Back to Sessions
+                </button>
+            </div>
+        `;
+    }
+}
+
+
+async function openHistoryMessage(encodedFile, messageType) {
+
+    const container =
+        document.getElementById("historyContainer");
+
+    const errorBox =
+        document.getElementById("historyError");
+
+    const file =
+        decodeURIComponent(encodedFile);
+
+    errorBox.style.display = "none";
+
+    container.innerHTML = `
+        <div class="empty">
+            Loading RTCM ${messageType} details...
+        </div>
+    `;
+
+    try {
+
+        const response = await fetch(
+            API_BASE +
+            "/api/history/session/" +
+            encodeURIComponent(file) +
+            "/message/" +
+            encodeURIComponent(messageType) +
+            "?ts=" +
+            Date.now(),
+            { cache: "no-store" }
+        );
+
+        if (!response.ok) {
+            throw new Error(
+                "Backend returned " +
+                response.status
+            );
+        }
+
+        const data =
+            await response.json();
+
+        const fields =
+            Array.isArray(data.fields)
+                ? data.fields
+                : [];
+
+        let html = `
+            <div style="margin-bottom:16px; display:flex; gap:8px; flex-wrap:wrap;">
+                <button
+                    type="button"
+                    onclick="openHistorySession('${encodeURIComponent(file)}')">
+                    ← Back to Messages
+                </button>
+
+                <button
+                    type="button"
+                    onclick="closeHistorySession()">
+                    Back to Sessions
+                </button>
+            </div>
+
+            <div style="margin-bottom:18px;">
+                <h3 style="margin:0 0 6px 0;">
+                    RTCM ${escapeHtml(
+                        String(data.message_type)
+                    )}
+                </h3>
+
+                <div class="status-sub">
+                    ${escapeHtml(
+                        data.description ||
+                        "Unknown RTCM message"
+                    )}
+                </div>
+            </div>
+
+            <div class="table-wrapper">
+                <table>
+                    <tbody>
+
+                        <tr>
+                            <th>Recording</th>
+                            <td>
+                                ${escapeHtml(
+                                    data.recording || file
+                                )}
+                            </td>
+                        </tr>
+
+                        <tr>
+                            <th>Message Type</th>
+                            <td>
+                                RTCM ${escapeHtml(
+                                    String(data.message_type)
+                                )}
+                            </td>
+                        </tr>
+
+                        <tr>
+                            <th>Count</th>
+                            <td>
+                                ${Number(data.count || 0)}
+                            </td>
+                        </tr>
+
+                        <tr>
+                            <th>Raw Size</th>
+                            <td>
+                                ${Number(data.raw_size || 0)} bytes
+                            </td>
+                        </tr>
+
+                        <tr>
+                            <th>CRC</th>
+                            <td>
+                                ${escapeHtml(
+                                    data.crc || "UNKNOWN"
+                                )}
+                            </td>
+                        </tr>
+
+                        <tr>
+                            <th>Decoder</th>
+                            <td>
+                                ${escapeHtml(
+                                    data.decoder || "—"
+                                )}
+                            </td>
+                        </tr>
+
+                        <tr>
+                            <th>Decoded Fields</th>
+                            <td>
+                                ${Number(
+                                    data.decoded_field_count || 0
+                                )}
+                            </td>
+                        </tr>
+
+                    </tbody>
+                </table>
+            </div>
+
+            <div style="margin-top:18px;">
+                <h3>Raw RTCM HEX</h3>
+
+                <pre style="
+                    white-space:pre-wrap;
+                    word-break:break-all;
+                    overflow-wrap:anywhere;
+                ">${escapeHtml(
+                    data.raw_hex || "—"
+                )}</pre>
+            </div>
+
+            <div style="margin-top:18px;">
+                <h3>Decoded RTCM Fields</h3>
+        `;
+
+        if (fields.length === 0) {
+
+            html += `
+                <div class="empty">
+                    No decoded fields available.
+                </div>
+            `;
+
+        } else {
+
+            html += `
+                <div class="table-wrapper">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Field</th>
+                                <th>Name</th>
+                                <th>Value</th>
+                                <th>Type</th>
+                                <th>Unit</th>
+                            </tr>
+                        </thead>
+
+                        <tbody>
+            `;
+
+            for (const field of fields) {
+
+                html += `
+                    <tr>
+                        <td>
+                            ${escapeHtml(
+                                field.field || "—"
+                            )}
+                        </td>
+
+                        <td>
+                            ${escapeHtml(
+                                field.name || "—"
+                            )}
+                        </td>
+
+                        <td>
+                            ${escapeHtml(
+                                String(
+                                    field.value ?? "—"
+                                )
+                            )}
+                        </td>
+
+                        <td>
+                            ${escapeHtml(
+                                field.type || "—"
+                            )}
+                        </td>
+
+                        <td>
+                            ${escapeHtml(
+                                field.unit || "—"
+                            )}
+                        </td>
+                    </tr>
+                `;
+            }
+
+            html += `
+                        </tbody>
+                    </table>
+                </div>
+            `;
+        }
+
+        html += `
+            </div>
+        `;
+
+        container.innerHTML = html;
+
+    } catch (error) {
+
+        console.error(
+            "History message error:",
+            error
+        );
+
+        errorBox.textContent =
+            "Could not open RTCM message: " +
+            error.message;
+
+        errorBox.style.display =
+            "block";
+
+        container.innerHTML = `
+            <div class="empty">
+                Unable to load RTCM message details.
+            </div>
+
+            <div style="margin-top:16px;">
+                <button
+                    type="button"
+                    onclick="openHistorySession('${encodeURIComponent(file)}')">
+                    ← Back to Messages
+                </button>
+            </div>
+        `;
+    }
+}
+
+
+function closeHistorySession() {
+
+    selectedHistorySession = null;
+
+    loadHistory();
 }
 
 
