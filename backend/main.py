@@ -5,6 +5,7 @@ from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from threading import Thread, Lock
 import io
+import json
 import re
 import time
 
@@ -774,8 +775,87 @@ def cleanup_old_recordings():
                 tz=timezone.utc
             ) < cutoff:
                 path.unlink()
+
+                cache_path = path.with_suffix(".json")
+                try:
+                    cache_path.unlink()
+                except OSError:
+                    pass
         except OSError:
             continue
+
+
+
+def history_cache_path(recording_path):
+    return recording_path.with_suffix(".json")
+
+
+def empty_history_cache(path):
+    return {
+        "version": 1,
+        "file": path.name,
+        "size_bytes": 0,
+        "rtcm_messages": 0,
+        "message_counts": {},
+        "crc_errors": 0,
+        "decode_errors": 0,
+        "updated_at": None,
+    }
+
+
+def load_history_cache(path):
+    cache_path = history_cache_path(path)
+
+    try:
+        data = json.loads(cache_path.read_text())
+        if data.get("version") != 1 or data.get("file") != path.name:
+            raise ValueError("invalid cache")
+        return data
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return empty_history_cache(path)
+
+
+def write_history_cache(path, cache):
+    cache_path = history_cache_path(path)
+    temp_path = cache_path.with_suffix(".json.tmp")
+    temp_path.write_text(json.dumps(cache, separators=(",", ":")))
+    temp_path.replace(cache_path)
+
+
+def build_history_cache(path):
+    cache = empty_history_cache(path)
+
+    for frame in read_rtcm_frames(path):
+        if not check_crc(frame):
+            cache["crc_errors"] += 1
+            continue
+
+        cache["rtcm_messages"] += 1
+
+        message_type = get_message_type(frame)
+        if message_type is not None:
+            key = str(message_type)
+            cache["message_counts"][key] = (
+                cache["message_counts"].get(key, 0) + 1
+            )
+
+        if decode_frame(frame) is None:
+            cache["decode_errors"] += 1
+
+    cache["size_bytes"] = path.stat().st_size
+    cache["updated_at"] = datetime.now(timezone.utc).isoformat()
+    write_history_cache(path, cache)
+    return cache
+
+
+def get_history_cache(path):
+    actual_size = path.stat().st_size
+    cache = load_history_cache(path)
+
+    if cache.get("size_bytes") != actual_size:
+        return build_history_cache(path)
+
+    return cache
 
 
 def ensure_daily_recording():
@@ -803,6 +883,7 @@ def ensure_daily_recording():
             "bytes": path.stat().st_size,
             "frames": 0,
             "day": day,
+            "history_cache": load_history_cache(path),
         })
 
     cleanup_old_recordings()
@@ -908,6 +989,32 @@ def save_recording_data(data, frames):
 
         recording_state["bytes"] += len(data)
         recording_state["frames"] += len(frames)
+
+        cache = recording_state.get("history_cache")
+        if cache is None:
+            cache = load_history_cache(path)
+
+        for frame in frames:
+            if not check_crc(frame):
+                cache["crc_errors"] += 1
+                continue
+
+            cache["rtcm_messages"] += 1
+
+            message_type = get_message_type(frame)
+            if message_type is not None:
+                key = str(message_type)
+                cache["message_counts"][key] = (
+                    cache["message_counts"].get(key, 0) + 1
+                )
+
+            if decode_frame(frame) is None:
+                cache["decode_errors"] += 1
+
+        cache["size_bytes"] = path.stat().st_size
+        cache["updated_at"] = datetime.now(timezone.utc).isoformat()
+        recording_state["history_cache"] = cache
+        write_history_cache(path, cache)
 
 
 def live_worker():
@@ -1231,6 +1338,7 @@ def download_recording():
 def history_sessions():
     """
     Return automatic RTCM history summaries for the last 7 days.
+    Uses cached statistics instead of re-parsing binary recordings.
     """
 
     now = datetime.now(timezone.utc)
@@ -1254,28 +1362,8 @@ def history_sessions():
             if modified < last_7d or stat.st_size == 0:
                 continue
 
-            frames = read_rtcm_frames(path)
-
-            message_counts = {}
-            crc_errors = 0
-            decode_errors = 0
-            valid_frames = 0
-
-            for frame in frames:
-                if not check_crc(frame):
-                    crc_errors += 1
-                    continue
-
-                valid_frames += 1
-
-                message_type = get_message_type(frame)
-                if message_type is not None:
-                    message_counts[str(message_type)] = (
-                        message_counts.get(str(message_type), 0) + 1
-                    )
-
-                if decode_frame(frame) is None:
-                    decode_errors += 1
+            cache = get_history_cache(path)
+            message_counts = dict(cache.get("message_counts", {}))
 
             sessions.append({
                 "file": path.name,
@@ -1286,19 +1374,18 @@ def history_sessions():
                 "time": modified.strftime("%H:%M:%S"),
                 "within_last_24h": modified >= last_24h,
                 "within_last_7d": modified >= last_7d,
-                "rtcm_messages": valid_frames,
+                "rtcm_messages": int(cache.get("rtcm_messages", 0)),
                 "message_types": len(message_counts),
                 "message_counts": message_counts,
-                "crc_errors": crc_errors,
-                "decode_errors": decode_errors
+                "crc_errors": int(cache.get("crc_errors", 0)),
+                "decode_errors": int(cache.get("decode_errors", 0))
             })
 
-        except OSError:
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
             continue
 
     last_24h_sessions = [
-        session
-        for session in sessions
+        session for session in sessions
         if session["within_last_24h"]
     ]
 
@@ -1306,55 +1393,30 @@ def history_sessions():
         "count": len(sessions),
         "last_24h": {
             "session_count": len(last_24h_sessions),
-            "data_bytes": sum(
-                session["size_bytes"]
-                for session in last_24h_sessions
-            ),
-            "rtcm_messages": sum(
-                session["rtcm_messages"]
-                for session in last_24h_sessions
-            ),
+            "data_bytes": sum(s["size_bytes"] for s in last_24h_sessions),
+            "rtcm_messages": sum(s["rtcm_messages"] for s in last_24h_sessions),
             "message_types": len({
-                message_type
-                for session in last_24h_sessions
-                for message_type in session["message_counts"]
+                mt
+                for s in last_24h_sessions
+                for mt in s["message_counts"]
             }),
-            "crc_errors": sum(
-                session["crc_errors"]
-                for session in last_24h_sessions
-            ),
-            "decode_errors": sum(
-                session["decode_errors"]
-                for session in last_24h_sessions
-            )
+            "crc_errors": sum(s["crc_errors"] for s in last_24h_sessions),
+            "decode_errors": sum(s["decode_errors"] for s in last_24h_sessions)
         },
         "last_7d": {
             "session_count": len(sessions),
-            "data_bytes": sum(
-                session["size_bytes"]
-                for session in sessions
-            ),
-            "rtcm_messages": sum(
-                session["rtcm_messages"]
-                for session in sessions
-            ),
+            "data_bytes": sum(s["size_bytes"] for s in sessions),
+            "rtcm_messages": sum(s["rtcm_messages"] for s in sessions),
             "message_types": len({
-                message_type
-                for session in sessions
-                for message_type in session["message_counts"]
+                mt
+                for s in sessions
+                for mt in s["message_counts"]
             }),
-            "crc_errors": sum(
-                session["crc_errors"]
-                for session in sessions
-            ),
-            "decode_errors": sum(
-                session["decode_errors"]
-                for session in sessions
-            )
+            "crc_errors": sum(s["crc_errors"] for s in sessions),
+            "decode_errors": sum(s["decode_errors"] for s in sessions)
         },
         "sessions": sessions
     }
-
 
 @app.get("/api/history/session/{filename}")
 def history_session_messages(filename: str):
