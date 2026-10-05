@@ -756,7 +756,57 @@ recording_state = {
     "started_at": None,
     "bytes": 0,
     "frames": 0,
+    "day": None,
 }
+
+AUTO_RECORDING_RETENTION_DAYS = 7
+
+
+def cleanup_old_recordings():
+    cutoff = datetime.now(timezone.utc) - timedelta(
+        days=AUTO_RECORDING_RETENTION_DAYS
+    )
+
+    for path in RECORDINGS_DIR.glob("*.bin"):
+        try:
+            if datetime.fromtimestamp(
+                path.stat().st_mtime,
+                tz=timezone.utc
+            ) < cutoff:
+                path.unlink()
+        except OSError:
+            continue
+
+
+def ensure_daily_recording():
+    now = datetime.now(timezone.utc)
+    day = now.strftime("%Y-%m-%d")
+
+    with recording_lock:
+        current_file = recording_state.get("file")
+
+        if (
+            recording_state.get("active")
+            and recording_state.get("day") == day
+            and current_file
+        ):
+            return Path(current_file)
+
+        filename = f"{day}.bin"
+        path = RECORDINGS_DIR / filename
+        path.touch(exist_ok=True)
+
+        recording_state.update({
+            "active": True,
+            "file": str(path),
+            "started_at": now.isoformat(),
+            "bytes": path.stat().st_size,
+            "frames": 0,
+            "day": day,
+        })
+
+    cleanup_old_recordings()
+    return path
 
 
 def reset_live_state():
@@ -850,12 +900,9 @@ def update_live_frame(frame):
 
 
 def save_recording_data(data, frames):
+    path = ensure_daily_recording()
+
     with recording_lock:
-        if not recording_state["active"]:
-            return
-
-        path = Path(recording_state["file"])
-
         with path.open("ab") as output:
             output.write(data)
 
@@ -1183,8 +1230,13 @@ def download_recording():
 @app.get("/api/history/sessions")
 def history_sessions():
     """
-    Return all recorded RTCM sessions available in backend/recordings.
+    Return automatic RTCM history summaries for the last 7 days.
     """
+
+    now = datetime.now(timezone.utc)
+    last_24h = now - timedelta(days=1)
+    last_7d = now - timedelta(days=AUTO_RECORDING_RETENTION_DAYS)
+
     sessions = []
 
     for path in sorted(
@@ -1194,22 +1246,112 @@ def history_sessions():
     ):
         try:
             stat = path.stat()
+            modified = datetime.fromtimestamp(
+                stat.st_mtime,
+                tz=timezone.utc
+            )
+
+            if modified < last_7d or stat.st_size == 0:
+                continue
+
+            frames = read_rtcm_frames(path)
+
+            message_counts = {}
+            crc_errors = 0
+            decode_errors = 0
+            valid_frames = 0
+
+            for frame in frames:
+                if not check_crc(frame):
+                    crc_errors += 1
+                    continue
+
+                valid_frames += 1
+
+                message_type = get_message_type(frame)
+                if message_type is not None:
+                    message_counts[str(message_type)] = (
+                        message_counts.get(str(message_type), 0) + 1
+                    )
+
+                if decode_frame(frame) is None:
+                    decode_errors += 1
 
             sessions.append({
                 "file": path.name,
                 "size_bytes": stat.st_size,
                 "modified_unix": int(stat.st_mtime),
-                "modified_utc": datetime.fromtimestamp(
-                    stat.st_mtime,
-                    tz=timezone.utc
-                ).isoformat()
+                "modified_utc": modified.isoformat(),
+                "date": modified.strftime("%Y-%m-%d"),
+                "time": modified.strftime("%H:%M:%S"),
+                "within_last_24h": modified >= last_24h,
+                "within_last_7d": modified >= last_7d,
+                "rtcm_messages": valid_frames,
+                "message_types": len(message_counts),
+                "message_counts": message_counts,
+                "crc_errors": crc_errors,
+                "decode_errors": decode_errors
             })
 
         except OSError:
             continue
 
+    last_24h_sessions = [
+        session
+        for session in sessions
+        if session["within_last_24h"]
+    ]
+
     return {
         "count": len(sessions),
+        "last_24h": {
+            "session_count": len(last_24h_sessions),
+            "data_bytes": sum(
+                session["size_bytes"]
+                for session in last_24h_sessions
+            ),
+            "rtcm_messages": sum(
+                session["rtcm_messages"]
+                for session in last_24h_sessions
+            ),
+            "message_types": len({
+                message_type
+                for session in last_24h_sessions
+                for message_type in session["message_counts"]
+            }),
+            "crc_errors": sum(
+                session["crc_errors"]
+                for session in last_24h_sessions
+            ),
+            "decode_errors": sum(
+                session["decode_errors"]
+                for session in last_24h_sessions
+            )
+        },
+        "last_7d": {
+            "session_count": len(sessions),
+            "data_bytes": sum(
+                session["size_bytes"]
+                for session in sessions
+            ),
+            "rtcm_messages": sum(
+                session["rtcm_messages"]
+                for session in sessions
+            ),
+            "message_types": len({
+                message_type
+                for session in sessions
+                for message_type in session["message_counts"]
+            }),
+            "crc_errors": sum(
+                session["crc_errors"]
+                for session in sessions
+            ),
+            "decode_errors": sum(
+                session["decode_errors"]
+                for session in sessions
+            )
+        },
         "sessions": sessions
     }
 

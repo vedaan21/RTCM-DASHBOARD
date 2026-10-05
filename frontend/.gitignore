@@ -1,0 +1,4 @@
+.vercel
+
+# Local history backups
+index.html.before_*

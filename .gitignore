@@ -2,3 +2,11 @@
 .env
 .venv/
 __pycache__/
+
+# Local RTCM recordings
+backend/recordings/*.bin
+
+# Local backup files
+backend/main.py.before_*
+backend/main.py.backup
+frontend/index.html.before_*
