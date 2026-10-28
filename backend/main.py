@@ -1,9 +1,9 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
-from threading import Thread, Lock
+from threading import Thread, Lock, Event
 import io
 import json
 import re
@@ -726,6 +726,7 @@ live_lock = Lock()
 
 live_client = None
 live_thread = None
+live_stop_event = Event()
 
 live_state = {
     "status": "DISCONNECTED",
@@ -777,10 +778,12 @@ def cleanup_old_recordings():
                 path.unlink()
 
                 cache_path = path.with_suffix(".json")
-                try:
-                    cache_path.unlink()
-                except OSError:
-                    pass
+                timeline_path = path.with_suffix(".timeline.jsonl")
+                for old_file in (cache_path, timeline_path):
+                    try:
+                        old_file.unlink()
+                    except OSError:
+                        pass
         except OSError:
             continue
 
@@ -991,8 +994,14 @@ def update_live_frame(frame):
             live_state["last_fields"] = fields
 
 
-def save_recording_data(data, frames):
+def save_recording_data(data, frames, frame_times=None):
     path = ensure_daily_recording()
+
+    if frame_times is None:
+        frame_times = [
+            datetime.now(timezone.utc).isoformat()
+            for _ in frames
+        ]
 
     with recording_lock:
         with path.open("ab") as output:
@@ -1005,22 +1014,47 @@ def save_recording_data(data, frames):
         if cache is None:
             cache = load_history_cache(path)
 
-        for frame in frames:
+        timeline_rows = []
+
+        for index, frame in enumerate(frames):
             if not check_crc(frame):
                 cache["crc_errors"] += 1
                 continue
 
             cache["rtcm_messages"] += 1
-
             message_type = get_message_type(frame)
+
             if message_type is not None:
                 key = str(message_type)
                 cache["message_counts"][key] = (
                     cache["message_counts"].get(key, 0) + 1
                 )
 
-            if decode_frame(frame) is None:
+            decoded = decode_frame(frame)
+            if decoded is None:
                 cache["decode_errors"] += 1
+
+            if message_type is not None:
+                timestamp = (
+                    frame_times[index]
+                    if index < len(frame_times)
+                    else datetime.now(timezone.utc).isoformat()
+                )
+                timeline_rows.append({
+                    "timestamp_utc": timestamp,
+                    "message_type": message_type,
+                    "size_bytes": len(frame),
+                    "crc_valid": True,
+                    "decode_valid": decoded is not None,
+                })
+
+        timeline_file = path.with_suffix(".timeline.jsonl")
+        if timeline_rows:
+            with timeline_file.open("a", encoding="utf-8") as output:
+                for row in timeline_rows:
+                    output.write(
+                        json.dumps(row, separators=(",", ":")) + "\n"
+                    )
 
         cache["size_bytes"] = path.stat().st_size
         cache["updated_at"] = datetime.now(timezone.utc).isoformat()
@@ -1032,57 +1066,78 @@ def live_worker():
     global live_client
 
     reset_live_state()
+    retry_delay = 5
 
-    client = NTRIPClient()
-    live_client = client
+    while not live_stop_event.is_set():
+        client = NTRIPClient()
+        live_client = client
+        buffer = b""
 
-    buffer = b""
+        try:
+            with live_lock:
+                live_state["status"] = "CONNECTING"
+                live_state["error"] = None
 
-    try:
-        client.connect()
+            client.connect()
 
-        with live_lock:
-            live_state["status"] = "CONNECTED"
-            live_state["host"] = client.host or ""
-            live_state["port"] = client.port
-            live_state["mountpoint"] = client.mountpoint or ""
+            with live_lock:
+                live_state["status"] = "CONNECTED"
+                live_state["host"] = client.host or ""
+                live_state["port"] = client.port
+                live_state["mountpoint"] = client.mountpoint or ""
 
-        while client.connected:
-            data = client.read(8192)
+            while client.connected and not live_stop_event.is_set():
+                data = client.read(8192)
 
-            if not data:
-                time.sleep(0.05)
-                continue
+                if not data:
+                    if live_stop_event.wait(0.05):
+                        break
+                    continue
 
-            buffer += data
+                chunk_received_at = datetime.now(timezone.utc).isoformat()
+                buffer += data
+                frames, buffer = extract_frames(buffer)
 
-            frames, buffer = extract_frames(buffer)
+                frame_times = [chunk_received_at] * len(frames)
 
-            for frame in frames:
-                update_live_frame(frame)
+                for frame in frames:
+                    update_live_frame(frame)
 
-            save_recording_data(data, frames)
+                save_recording_data(data, frames, frame_times)
 
-    except Exception as exc:
-        with live_lock:
-            live_state["status"] = "ERROR"
-            live_state["error"] = str(exc)
+            if not live_stop_event.is_set():
+                raise ConnectionError("NTRIP connection disconnected")
 
-    finally:
-        client.close()
+        except Exception as exc:
+            if not live_stop_event.is_set():
+                with live_lock:
+                    live_state["status"] = "ERROR"
+                    live_state["error"] = str(exc)
 
-        with live_lock:
-            if live_state["status"] != "ERROR":
-                live_state["status"] = "DISCONNECTED"
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
 
-        live_client = None
+            if live_client is client:
+                live_client = None
 
+        if not live_stop_event.is_set():
+            with live_lock:
+                live_state["status"] = "RECONNECTING"
+            live_stop_event.wait(retry_delay)
+
+    with live_lock:
+        live_state["status"] = "DISCONNECTED"
 
 def start_live_worker():
     global live_thread
 
     if live_thread and live_thread.is_alive():
         return False
+
+    live_stop_event.clear()
 
     live_thread = Thread(
         target=live_worker,
@@ -1091,15 +1146,20 @@ def start_live_worker():
     )
 
     live_thread.start()
-
     return True
 
 
 def stop_live_worker():
     global live_client
 
-    if live_client:
-        live_client.close()
+    live_stop_event.set()
+
+    client = live_client
+    if client:
+        try:
+            client.close()
+        except Exception:
+            pass
 
     with live_lock:
         live_state["status"] = "DISCONNECTED"
@@ -1344,6 +1404,53 @@ def download_recording():
 # =========================================================
 # LIST AVAILABLE MESSAGES
 # =========================================================
+
+@app.post("/api/history/import")
+async def import_history_recording(file: UploadFile = File(...)):
+    filename = Path(file.filename or "").name
+
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}\.bin", filename):
+        raise HTTPException(status_code=400, detail="Filename must use YYYY-MM-DD.bin")
+
+    try:
+        datetime.strptime(filename[:10], "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid recording date")
+
+    destination = RECORDINGS_DIR / filename
+
+    if recording_state.get("file") == str(destination):
+        raise HTTPException(status_code=409, detail="Cannot import over the active recording")
+
+    content = await file.read()
+    await file.close()
+
+    if not content:
+        raise HTTPException(status_code=400, detail="Recording file is empty")
+
+    temp_path = destination.with_suffix(".bin.importing")
+
+    try:
+        temp_path.write_bytes(content)
+        temp_path.replace(destination)
+        cache = build_history_cache(destination)
+        return {
+            "success": True,
+            "file": filename,
+            "size_bytes": destination.stat().st_size,
+            "rtcm_messages": cache["rtcm_messages"],
+            "message_counts": cache["message_counts"],
+            "crc_errors": cache["crc_errors"],
+            "decode_errors": cache["decode_errors"],
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Could not import recording: {exc}")
+    finally:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
+
 
 @app.get("/api/history/sessions")
 def history_sessions():
@@ -1804,3 +1911,146 @@ def root():
         "recording": RECORDING_FILE.name
     }
     
+
+
+@app.get("/api/history/timeline")
+def history_timeline(
+    date: str,
+    start_time: str = "00:00",
+    end_time: str = "23:59",
+    message_type: str = "",
+    gap_seconds: int = 10,
+):
+    """
+    Return timestamped RTCM frames for an IST date/time window.
+    Gaps mean no valid RTCM frame was recorded during that interval.
+    """
+    try:
+        start_local = datetime.fromisoformat(
+            f"{date}T{start_time}:00+05:30"
+        )
+        end_local = datetime.fromisoformat(
+            f"{date}T{end_time}:59.999999+05:30"
+        )
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Use date=YYYY-MM-DD and times=HH:MM."
+        )
+
+    if end_local <= start_local:
+        raise HTTPException(
+            status_code=400,
+            detail="End time must be after start time on the selected date."
+        )
+
+    if gap_seconds < 1 or gap_seconds > 3600:
+        raise HTTPException(
+            status_code=400,
+            detail="gap_seconds must be between 1 and 3600."
+        )
+
+    start_utc = start_local.astimezone(timezone.utc)
+    end_utc = end_local.astimezone(timezone.utc)
+    selected_type = message_type.strip()
+
+    rows = []
+    all_window_rows = []
+    all_types = set()
+
+    for timeline_file in RECORDINGS_DIR.glob("*.timeline.jsonl"):
+        try:
+            with timeline_file.open("r", encoding="utf-8") as source:
+                for line in source:
+                    try:
+                        row = json.loads(line)
+                        stamp = datetime.fromisoformat(
+                            row["timestamp_utc"].replace("Z", "+00:00")
+                        ).astimezone(timezone.utc)
+                        mt = str(row.get("message_type", ""))
+                        if mt:
+                            all_types.add(mt)
+
+                        if not (start_utc <= stamp <= end_utc):
+                            continue
+
+                        row["timestamp_utc"] = stamp.isoformat()
+                        row["timestamp_ist"] = stamp.astimezone(
+                            start_local.tzinfo
+                        ).isoformat()
+
+                        # Keep every valid frame for stream-gap calculations.
+                        all_window_rows.append(row)
+
+                        # Apply the message-type filter only to displayed records.
+                        if selected_type and mt != selected_type:
+                            continue
+                        rows.append(row)
+                    except (ValueError, TypeError, KeyError):
+                        continue
+        except OSError:
+            continue
+
+    rows.sort(key=lambda item: item["timestamp_utc"])
+    all_window_rows.sort(key=lambda item: item["timestamp_utc"])
+
+    counts = {}
+    for row in rows:
+        mt = str(row["message_type"])
+        counts[mt] = counts.get(mt, 0) + 1
+
+    gaps = []
+    if all_window_rows:
+        first = datetime.fromisoformat(all_window_rows[0]["timestamp_utc"])
+        if (first - start_utc).total_seconds() >= gap_seconds:
+            gaps.append({
+                "start_utc": start_utc.isoformat(),
+                "end_utc": first.isoformat(),
+                "duration_seconds": round((first - start_utc).total_seconds(), 2),
+                "description": "No valid RTCM frame recorded",
+            })
+
+        for previous, current in zip(all_window_rows, all_window_rows[1:]):
+            a = datetime.fromisoformat(previous["timestamp_utc"])
+            b = datetime.fromisoformat(current["timestamp_utc"])
+            duration = (b - a).total_seconds()
+            if duration >= gap_seconds:
+                gaps.append({
+                    "start_utc": a.isoformat(),
+                    "end_utc": b.isoformat(),
+                    "duration_seconds": round(duration, 2),
+                    "description": "No valid RTCM frame recorded",
+                })
+
+        last = datetime.fromisoformat(all_window_rows[-1]["timestamp_utc"])
+        if (end_utc - last).total_seconds() >= gap_seconds:
+            gaps.append({
+                "start_utc": last.isoformat(),
+                "end_utc": end_utc.isoformat(),
+                "duration_seconds": round((end_utc - last).total_seconds(), 2),
+                "description": "No valid RTCM frame recorded",
+            })
+    elif (end_utc - start_utc).total_seconds() >= gap_seconds:
+        gaps.append({
+            "start_utc": start_utc.isoformat(),
+            "end_utc": end_utc.isoformat(),
+            "duration_seconds": round((end_utc - start_utc).total_seconds(), 2),
+            "description": "No valid RTCM frame recorded in this time window",
+        })
+
+    return {
+        "date_ist": date,
+        "start_time_ist": start_time,
+        "end_time_ist": end_time,
+        "message_type_filter": selected_type or None,
+        "gap_threshold_seconds": gap_seconds,
+        "record_count": len(rows),
+        "message_counts": counts,
+        "message_types_seen_in_history_but_not_window": sorted(all_types - set(counts)),
+        "gaps": gaps,
+        "records": rows,
+        "note": (
+            "Only valid-CRC frames extracted by the existing receiver parser are indexed. "
+            "A type not seen in this window is not proof that it was expected but missing."
+        ),
+    }
