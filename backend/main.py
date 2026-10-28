@@ -1407,49 +1407,121 @@ def download_recording():
 
 @app.post("/api/history/import")
 async def import_history_recording(file: UploadFile = File(...)):
+    """Import dated RTCM recordings from a ZIP without unnecessarily re-decoding them."""
+    import zipfile
+
     filename = Path(file.filename or "").name
-
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}\.bin", filename):
-        raise HTTPException(status_code=400, detail="Filename must use YYYY-MM-DD.bin")
-
-    try:
-        datetime.strptime(filename[:10], "%Y-%m-%d")
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid recording date")
-
-    destination = RECORDINGS_DIR / filename
-
-    if recording_state.get("file") == str(destination):
-        raise HTTPException(status_code=409, detail="Cannot import over the active recording")
-
     content = await file.read()
     await file.close()
 
     if not content:
-        raise HTTPException(status_code=400, detail="Recording file is empty")
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
-    temp_path = destination.with_suffix(".bin.importing")
+    imported = []
 
     try:
-        temp_path.write_bytes(content)
-        temp_path.replace(destination)
-        cache = build_history_cache(destination)
-        return {
-            "success": True,
-            "file": filename,
-            "size_bytes": destination.stat().st_size,
-            "rtcm_messages": cache["rtcm_messages"],
-            "message_counts": cache["message_counts"],
-            "crc_errors": cache["crc_errors"],
-            "decode_errors": cache["decode_errors"],
-        }
+        if filename.lower().endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                for info in archive.infolist():
+                    if info.is_dir():
+                        continue
+
+                    member = Path(info.filename)
+                    name = member.name
+
+                    # Ignore folders and accept only dated recording/cache files.
+                    if not re.fullmatch(r"\\d{4}-\\d{2}-\\d{2}\\.(bin|json)", name):
+                        continue
+
+                    date_text = name[:10]
+                    try:
+                        datetime.strptime(date_text, "%Y-%m-%d")
+                    except ValueError:
+                        continue
+
+                    destination = RECORDINGS_DIR / name
+
+                    if name.endswith(".bin"):
+                        if recording_state.get("file") == str(destination):
+                            raise HTTPException(
+                                status_code=409,
+                                detail=f"Cannot import over the active recording: {name}"
+                            )
+
+                        data = archive.read(info)
+                        if not data:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=f"Recording is empty: {name}"
+                            )
+                        destination.write_bytes(data)
+                        imported.append(name)
+
+                    else:
+                        # Cache files are accepted only for the same dated recording.
+                        cache_data = json.loads(archive.read(info).decode("utf-8"))
+                        if cache_data.get("file") != f"{date_text}.bin":
+                            continue
+                        bin_path = RECORDINGS_DIR / f"{date_text}.bin"
+                        if not bin_path.exists():
+                            continue
+                        if cache_data.get("size_bytes") != bin_path.stat().st_size:
+                            continue
+                        (RECORDINGS_DIR / name).write_text(
+                            json.dumps(cache_data, separators=(",", ":")),
+                            encoding="utf-8"
+                        )
+
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Upload a ZIP containing dated YYYY-MM-DD.bin and matching .json cache files"
+            )
+
+        if not imported:
+            raise HTTPException(
+                status_code=400,
+                detail="No valid dated .bin recordings were found in the ZIP"
+            )
+
+        results = []
+        for name in imported:
+            path = RECORDINGS_DIR / name
+            cache_path = path.with_suffix(".json")
+            cache = None
+
+            if cache_path.exists():
+                try:
+                    candidate = json.loads(cache_path.read_text(encoding="utf-8"))
+                    if (
+                        candidate.get("file") == name
+                        and candidate.get("size_bytes") == path.stat().st_size
+                    ):
+                        cache = candidate
+                except (ValueError, OSError):
+                    cache = None
+
+            # Only decode if a matching cache wasn't included or is invalid.
+            if cache is None:
+                cache = build_history_cache(path)
+
+            results.append({
+                "file": name,
+                "size_bytes": path.stat().st_size,
+                "rtcm_messages": cache.get("rtcm_messages", 0),
+                "message_counts": cache.get("message_counts", {}),
+                "crc_errors": cache.get("crc_errors", 0),
+                "decode_errors": cache.get("decode_errors", 0),
+            })
+
+        return {"success": True, "imported": results}
+
+    except HTTPException:
+        raise
+    except zipfile.BadZipFile:
+        raise HTTPException(status_code=400, detail="Uploaded ZIP file is invalid")
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Could not import recording: {exc}")
-    finally:
-        try:
-            temp_path.unlink()
-        except OSError:
-            pass
 
 
 @app.get("/api/history/sessions")
