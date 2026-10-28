@@ -1430,7 +1430,7 @@ async def import_history_recording(file: UploadFile = File(...)):
                     name = member.name
 
                     # Ignore folders and accept only dated recording/cache files.
-                    if not re.fullmatch(r"\\d{4}-\\d{2}-\\d{2}\\.(bin|json)", name):
+                    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}\.(bin|json)", name):
                         continue
 
                     date_text = name[:10]
