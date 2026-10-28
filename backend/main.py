@@ -1557,12 +1557,17 @@ def history_sessions():
             cache = get_history_cache(path)
             message_counts = dict(cache.get("message_counts", {}))
 
+            try:
+                recording_date = datetime.strptime(path.stem, "%Y-%m-%d").date()
+            except ValueError:
+                recording_date = modified.date()
+
             sessions.append({
                 "file": path.name,
                 "size_bytes": stat.st_size,
                 "modified_unix": int(stat.st_mtime),
                 "modified_utc": modified.isoformat(),
-                "date": modified.strftime("%Y-%m-%d"),
+                "date": recording_date.isoformat(),
                 "time": modified.strftime("%H:%M:%S"),
                 "within_last_24h": modified >= last_24h,
                 "within_last_7d": modified >= last_7d,
