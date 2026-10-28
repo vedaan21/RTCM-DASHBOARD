@@ -1422,6 +1422,8 @@ async def import_history_recording(file: UploadFile = File(...)):
     try:
         if filename.lower().endswith(".zip"):
             with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                print("IMPORT DEBUG filename:", repr(filename), flush=True)
+                print("IMPORT DEBUG ZIP entries:", [repr(i.filename) for i in archive.infolist()], flush=True)
                 for info in archive.infolist():
                     if info.is_dir():
                         continue
