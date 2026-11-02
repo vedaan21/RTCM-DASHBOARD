@@ -783,6 +783,7 @@ live_state = {
     "message_last_seen": {},
     "message_bytes": {},
     "message_latest": {},
+    "satellite_tracking": {},
     "last_message_type": None,
     "last_message_hex": "",
     "last_fields": [],
@@ -957,12 +958,40 @@ def reset_live_state():
             "message_last_seen": {},
             "message_bytes": {},
             "message_latest": {},
+            "satellite_tracking": {},
             "last_message_type": None,
             "last_message_hex": "",
             "last_fields": [],
             "gps_week": None,
             "error": None,
         })
+
+
+def extract_satellite_ids(parsed, message_type):
+    if parsed is None:
+        return []
+
+    constellation = {
+        107: "G",
+        108: "R",
+        109: "E",
+        112: "C",
+    }.get(message_type // 10)
+
+    if constellation is None:
+        return []
+
+    satellites = set()
+
+    for key, value in vars(parsed).items():
+        if re.fullmatch(r"PRN_\d+", str(key)) and value is not None:
+            try:
+                satellite_number = int(str(value).strip())
+                satellites.add(f"{constellation}{satellite_number:02d}")
+            except (ValueError, TypeError):
+                continue
+
+    return sorted(satellites)
 
 
 def update_live_frame(frame):
@@ -1015,6 +1044,23 @@ def update_live_frame(frame):
         if parsed is not None:
             fields = parsed_to_fields(parsed, gps_week=gps_week)
             decode_status = "VALID"
+
+            satellite_ids = extract_satellite_ids(parsed, message_type)
+            message_key = str(message_type)
+
+            satellite_data = live_state["satellite_tracking"].setdefault(
+                message_key, {}
+            )
+
+            for satellite_id in satellite_ids:
+                if satellite_id not in satellite_data:
+                    satellite_data[satellite_id] = {
+                        "first_seen": now,
+                        "observations": 0,
+                    }
+
+                satellite_data[satellite_id]["last_seen"] = now
+                satellite_data[satellite_id]["observations"] += 1
         else:
             live_state["decode_errors"] += 1
 
@@ -1230,6 +1276,14 @@ def live_status():
         data["message_last_seen"] = dict(live_state["message_last_seen"])
         data["message_bytes"] = dict(live_state["message_bytes"])
         data["message_latest"] = dict(live_state["message_latest"])
+        data["satellite_tracking"] = {
+            message_type: {
+                satellite_id: dict(details)
+                for satellite_id, details in satellites.items()
+            }
+            for message_type, satellites
+            in live_state["satellite_tracking"].items()
+        }
 
     with recording_lock:
         data["recording"] = dict(recording_state)

@@ -549,6 +549,28 @@ th {
 
 
     <!-- =========================================
+         SATELLITE MONITORING
+    ========================================== -->
+
+    <div class="card">
+        <div class="card-title">
+            Satellite Monitoring
+        </div>
+
+        <div class="status-sub" style="margin-bottom:15px;">
+            Satellite observations tracked separately for each RTCM message type.
+            Monitoring window: 60 seconds.
+        </div>
+
+        <div id="satelliteMonitoringContainer">
+            <div class="empty">
+                Waiting for satellite observations...
+            </div>
+        </div>
+    </div>
+
+
+    <!-- =========================================
          HISTORY
     ========================================== -->
 
@@ -572,6 +594,79 @@ th {
 
         </div>
 
+    </div>
+
+
+    <!-- =========================================
+         RTCM TIMELINE
+    ========================================== -->
+
+    <div id="timelineCard" class="card">
+        <h2>RTCM Timeline</h2>
+
+        <p class="status-sub">
+            Choose a date and time to see which valid RTCM messages were recorded
+            and when no valid RTCM frame was observed.
+        </p>
+
+        <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:end;margin:16px 0;">
+            <label style="display:flex;flex-direction:column;gap:6px;">
+                Date (IST)
+                <input id="timelineDate" type="date">
+            </label>
+
+            <label style="display:flex;flex-direction:column;gap:6px;">
+                From
+                <input id="timelineStart" type="time" value="00:00">
+            </label>
+
+            <label style="display:flex;flex-direction:column;gap:6px;">
+                To
+                <input id="timelineEnd" type="time" value="23:59">
+            </label>
+
+            <label style="display:flex;flex-direction:column;gap:6px;">
+                RTCM message type
+                <select id="timelineMessageType">
+                    <option value="">All message types</option>
+                </select>
+            </label>
+
+            <button type="button" onclick="loadTimeline()">Show timeline</button>
+        </div>
+
+        <div id="timelineError" class="error" style="display:none;"></div>
+        <div id="timelineSummary" class="status-sub" aria-live="polite">
+            Choose a date and select “Show timeline”.
+        </div>
+
+        <div id="timelineGaps" style="margin:12px 0;"></div>
+
+        <div style="overflow-x:auto;">
+            <table style="width:100%;border-collapse:collapse;">
+                <thead>
+                    <tr>
+                        <th style="text-align:left;padding:8px;">Time (IST)</th>
+                        <th style="text-align:left;padding:8px;">Message type</th>
+                        <th style="text-align:left;padding:8px;">Size</th>
+                        <th style="text-align:left;padding:8px;">Decode status</th>
+                    </tr>
+                </thead>
+                <tbody id="timelineRows">
+                    <tr>
+                        <td colspan="4" class="empty" style="padding:10px;">
+                            No timeline loaded yet.
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+
+        <p class="status-sub" style="margin-top:12px;">
+            Note: “Not observed” means no matching recorded message was found in the selected
+            period. It does not prove that the message was expected. Timeline history starts
+            only after timestamp recording is running.
+        </p>
     </div>
 
 
@@ -1292,6 +1387,107 @@ async function loadSummary() {
 ========================================================= */
 
 let selectedHistorySession = null;
+
+async function loadSatelliteMonitoring() {
+    const container = document.getElementById(
+        "satelliteMonitoringContainer"
+    );
+
+    if (!container) return;
+
+    try {
+        const response = await fetch(
+            API_BASE + "/api/live/status?ts=" + Date.now(),
+            { cache: "no-store" }
+        );
+
+        if (!response.ok) {
+            throw new Error("Backend returned " + response.status);
+        }
+
+        const data = await response.json();
+        const tracking = data.satellite_tracking || {};
+        const messageTypes = Object.keys(tracking).sort(
+            (a, b) => Number(a) - Number(b)
+        );
+
+        if (messageTypes.length === 0) {
+            container.innerHTML = `
+                <div class="empty">
+                    Waiting for decoded MSM satellite observations...
+                </div>
+            `;
+            return;
+        }
+
+        const now = Date.now();
+
+        container.innerHTML = messageTypes.map(messageType => {
+            const satellites = Object.entries(tracking[messageType] || {})
+                .map(([id, details]) => {
+                    const lastSeen = new Date(details.last_seen.endsWith("Z") ? details.last_seen : details.last_seen + "Z").getTime();
+                    const ageSeconds = Math.max(
+                        0,
+                        Math.floor((now - lastSeen) / 1000)
+                    );
+                    const current = ageSeconds <= 60;
+
+                    return {
+                        id,
+                        observations: details.observations || 0,
+                        ageSeconds,
+                        current
+                    };
+                })
+                .sort((a, b) => a.id.localeCompare(b.id));
+
+            const currentCount = satellites.filter(
+                satellite => satellite.current
+            ).length;
+
+            return `
+                <div style="margin-bottom:20px;">
+                    <div style="display:flex;justify-content:space-between;
+                                align-items:center;margin-bottom:10px;">
+                        <strong>RTCM ${messageType}</strong>
+                        <span class="status-sub">
+                            ${currentCount} current / ${satellites.length} tracked
+                        </span>
+                    </div>
+
+                    <div style="display:grid;
+                                grid-template-columns:repeat(auto-fill,minmax(135px,1fr));
+                                gap:8px;">
+                        ${satellites.map(satellite => `
+                            <div style="padding:10px;border:1px solid var(--border-color, #444);
+                                        border-radius:8px;">
+                                <strong>${satellite.id}</strong>
+                                <div class="status-sub">
+                                    ${satellite.current ? "Current" : "No recent observation"}
+                                </div>
+                                <div class="status-sub">
+                                    Last seen: ${satellite.ageSeconds}s ago
+                                </div>
+                                <div class="status-sub">
+                                    Observations: ${satellite.observations}
+                                </div>
+                            </div>
+                        `).join("")}
+                    </div>
+                </div>
+            `;
+        }).join("");
+
+    } catch (error) {
+        container.innerHTML = `
+            <div class="error">
+                Satellite monitoring could not be loaded:
+                ${error.message}
+            </div>
+        `;
+    }
+}
+
 
 async function loadHistory() {
     const container =
@@ -2331,6 +2527,181 @@ function renderFields(fields) {
 }
 
 
+
+/* =========================================================
+   RTCM HISTORICAL TIMELINE
+========================================================= */
+
+async function loadTimeline() {
+    const dateInput = document.getElementById("timelineDate");
+    const startInput = document.getElementById("timelineStart");
+    const endInput = document.getElementById("timelineEnd");
+    const typeSelect = document.getElementById("timelineMessageType");
+    const errorBox = document.getElementById("timelineError");
+    const summaryBox = document.getElementById("timelineSummary");
+    const gapsBox = document.getElementById("timelineGaps");
+    const rowsBox = document.getElementById("timelineRows");
+
+    const escape = (value) => typeof escapeHtml === "function"
+        ? escapeHtml(String(value ?? ""))
+        : String(value ?? "").replace(/[&<>"']/g, (char) => ({
+            "&": "&amp;", "<": "&lt;", ">": "&gt;",
+            '"': "&quot;", "'": "&#39;"
+        }[char]));
+
+    const showError = (message) => {
+        errorBox.textContent = message;
+        errorBox.style.display = "block";
+    };
+
+    errorBox.textContent = "";
+    errorBox.style.display = "none";
+
+    const now = new Date();
+    const istDate = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Kolkata",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit"
+    }).format(now);
+
+    if (!dateInput.value) dateInput.value = istDate;
+
+    const date = dateInput.value;
+    const startTime = startInput.value || "00:00";
+    const endTime = endInput.value || "23:59";
+
+    if (endTime <= startTime) {
+        showError("End time must be later than start time on the selected date.");
+        return;
+    }
+
+    const selectedType = typeSelect.value || "";
+    const params = new URLSearchParams({
+        date,
+        start_time: startTime,
+        end_time: endTime,
+        gap_seconds: "10",
+        _ts: String(Date.now())
+    });
+    if (selectedType) params.set("message_type", selectedType);
+
+    summaryBox.textContent = "Loading recorded RTCM timeline…";
+    gapsBox.replaceChildren();
+    rowsBox.replaceChildren();
+
+    try {
+        const response = await fetch(
+            `${API_BASE}/api/history/timeline?${params.toString()}`,
+            { cache: "no-store" }
+        );
+
+        if (!response.ok) {
+            let detail = `Request failed (${response.status})`;
+            try {
+                const body = await response.json();
+                if (body.detail) detail = body.detail;
+            } catch (_) {}
+            throw new Error(detail);
+        }
+
+        const data = await response.json();
+        const records = Array.isArray(data.records) ? data.records : [];
+        const counts = data.message_counts || {};
+
+        const knownTypes = new Set([
+            ...Object.keys(counts),
+            ...(Array.isArray(data.message_types_seen_in_history_but_not_window)
+                ? data.message_types_seen_in_history_but_not_window : []),
+            ...records.map((row) => String(row.message_type ?? ""))
+        ]);
+        knownTypes.delete("");
+
+        const previousType = typeSelect.value;
+        const options = ['<option value="">All message types</option>'];
+        [...knownTypes].sort((a, b) => Number(a) - Number(b)).forEach((type) => {
+            options.push(
+                `<option value="${escape(type)}">${escape(type)}</option>`
+            );
+        });
+        typeSelect.innerHTML = options.join("");
+        if (previousType && knownTypes.has(previousType)) {
+            typeSelect.value = previousType;
+        } else if (selectedType && knownTypes.has(selectedType)) {
+            typeSelect.value = selectedType;
+        }
+
+        const countText = Object.entries(counts)
+            .sort((a, b) => Number(a[0]) - Number(b[0]))
+            .map(([type, count]) => `${type}: ${count}`)
+            .join(" · ");
+
+        summaryBox.textContent =
+            `${data.record_count ?? records.length} recorded frame(s) in this view` +
+            (countText ? ` — ${countText}` : " — no matching frames found.");
+
+        const formatIst = (value) => {
+            if (!value) return "Unknown time";
+            const parsed = new Date(value);
+            if (Number.isNaN(parsed.getTime())) return String(value);
+            return new Intl.DateTimeFormat("en-IN", {
+                timeZone: "Asia/Kolkata",
+                year: "numeric",
+                month: "2-digit",
+                day: "2-digit",
+                hour: "2-digit",
+                minute: "2-digit",
+                second: "2-digit",
+                hour12: false
+            }).format(parsed);
+        };
+
+        const gaps = Array.isArray(data.gaps) ? data.gaps : [];
+        if (gaps.length) {
+            gapsBox.innerHTML =
+                `<strong>${gaps.length} interval(s) with no valid recorded RTCM frame</strong>` +
+                '<ul style="padding-left:22px;">' +
+                gaps.map((gap) =>
+                    `<li>${escape(formatIst(gap.start_utc))} – ` +
+                    `${escape(formatIst(gap.end_utc))}: ` +
+                    `${escape(gap.duration_seconds)} seconds</li>`
+                ).join("") +
+                "</ul>";
+        } else {
+            gapsBox.textContent = "No gaps at or above 10 seconds were found in the recorded stream for this window.";
+        }
+
+        if (!records.length) {
+            rowsBox.innerHTML =
+                '<tr><td colspan="4">No recorded frames match this date, time, and message-type filter.</td></tr>';
+        } else {
+            rowsBox.innerHTML = records.map((row) => {
+                const status = row.decode_valid === true
+                    ? "Decoded"
+                    : row.decode_valid === false
+                        ? "CRC valid; decode unavailable"
+                        : "Unknown";
+                return `<tr>
+                    <td>${escape(formatIst(row.timestamp_utc))}</td>
+                    <td>${escape(row.message_type)}</td>
+                    <td>${escape(row.size_bytes ?? "—")}</td>
+                    <td>${escape(status)}</td>
+                </tr>`;
+            }).join("");
+        }
+
+        if (data.note) {
+            const note = document.createElement("p");
+            note.className = "status-sub";
+            note.textContent = data.note;
+            gapsBox.appendChild(note);
+        }
+    } catch (error) {
+        summaryBox.textContent = "Timeline could not be loaded.";
+        showError(error.message || "Unknown error while loading the timeline.");
+    }
+}
+
 /* =========================================================
    INITIAL LOAD
 ========================================================= */
@@ -2350,6 +2721,7 @@ async function refreshDashboard() {
 
         await loadLiveStatus();
         await loadSummary();
+        await loadSatelliteMonitoring();
         await loadHistory();
 
         console.log(
