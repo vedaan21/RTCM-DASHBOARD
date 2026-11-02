@@ -8,6 +8,8 @@ import io
 import json
 import re
 import time
+import os
+from supabase import create_client, Client
 
 from pyrtcm import RTCMReader, RTCM_DATA_FIELDS, datadesc
 from backend.ntrip_client import NTRIPClient
@@ -38,6 +40,43 @@ RECORDINGS_DIR = BASE_DIR / "recordings"
 RECORDINGS_DIR.mkdir(exist_ok=True)
 
 RECORDING_FILE = RECORDINGS_DIR / "rtcm_test_2026-09-22.bin"
+
+# =========================================================
+# SUPABASE STORAGE
+# =========================================================
+
+SUPABASE_URL = os.getenv("SUPABASE_URL")
+SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+SUPABASE_BUCKET = "rtcm-history"
+
+supabase: Client | None = None
+
+def upload_recording_to_supabase(path: Path):
+    """Upload one recording file to private Supabase storage."""
+    if supabase is None or not path.exists():
+        return False
+
+    try:
+        object_name = path.name
+        with path.open("rb") as file:
+            supabase.storage.from_(SUPABASE_BUCKET).upload(
+                path=object_name,
+                file=file,
+                file_options={
+                    "upsert": "true",
+                    "content-type": "application/octet-stream",
+                    "cache-control": "3600",
+                },
+            )
+        return True
+    except Exception as exc:
+        print(f"Supabase upload failed for {path.name}: {exc}")
+        return False
+
+
+if SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY:
+    supabase = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
+
 
 
 # =========================================================
@@ -2133,3 +2172,17 @@ def history_timeline(
             "A type not seen in this window is not proof that it was expected but missing."
         ),
     }
+
+
+# TEMPORARY: Supabase connection test endpoint
+@app.get("/api/supabase-test")
+def supabase_connection_test():
+    if supabase is None:
+        return {"success": False, "message": "Supabase credentials are not configured."}
+
+    try:
+        supabase.storage.from_(SUPABASE_BUCKET).list()
+        return {"success": True, "message": "Supabase bucket is accessible."}
+    except Exception as exc:
+        print(f"Supabase connection test failed: {exc}")
+        return {"success": False, "message": "Supabase connection or bucket access failed."}
