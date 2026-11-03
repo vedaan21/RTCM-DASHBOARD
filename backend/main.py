@@ -241,42 +241,39 @@ def clean_name(name):
 def get_pyrtcm_description(field_name):
 
     try:
-
         definition = RTCM_DATA_FIELDS.get(field_name)
 
-        if definition:
-
-            if isinstance(definition, (list, tuple)):
-
-                for item in definition:
-
-                    if isinstance(item, str):
-
-                        item = item.strip()
-
-                        if item and not item.isdigit():
+        if isinstance(definition, (list, tuple)):
+            # pyrtcm definitions store the field description
+            # after the data type, bit length and scale.
+            for item in reversed(definition):
+                if isinstance(item, str):
+                    item = item.strip()
+                    if item and not item.isdigit():
+                        if item.upper() not in {
+                            "UINT", "INT", "BIT", "BOOL",
+                            "CHAR", "STRING", "FLOAT"
+                        }:
                             return clean_name(item)
 
-            elif isinstance(definition, str):
-
-                definition = definition.strip()
-
-                if definition and not definition.isdigit():
-                    return clean_name(definition)
+        elif isinstance(definition, str):
+            definition = definition.strip()
+            if definition and not definition.isdigit():
+                return clean_name(definition)
 
     except Exception:
         pass
 
     try:
-
         result = datadesc(field_name)
-
         if result:
-
             result = str(result).strip()
-
             if result and not result.isdigit():
-                return clean_name(result)
+                if result.upper() not in {
+                    "UINT", "INT", "BIT", "BOOL",
+                    "CHAR", "STRING", "FLOAT"
+                }:
+                    return clean_name(result)
 
     except Exception:
         pass
