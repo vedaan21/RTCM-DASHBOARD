@@ -1392,6 +1392,21 @@ async function loadSatelliteMonitoring() {
         "112": "BeiDou"
     };
 
+    window.expandedSatelliteSystems = window.expandedSatelliteSystems || new Set();
+    window.toggleSatelliteDetails = function(system) {
+        const expanded = window.expandedSatelliteSystems;
+        if (expanded.has(system)) expanded.delete(system);
+        else expanded.add(system);
+
+        document.querySelectorAll("[data-satellite-system]").forEach(card => {
+            if (card.dataset.satelliteSystem !== system) return;
+            const details = card.querySelector(".satellite-details");
+            const arrow = card.querySelector(".satellite-toggle-arrow");
+            if (details) details.style.display = expanded.has(system) ? "block" : "none";
+            if (arrow) arrow.textContent = expanded.has(system) ? "▲" : "▼";
+        });
+    };
+
     try {
         const response = await fetch(
             API_BASE + "/api/live/status?ts=" + Date.now(),
@@ -1444,6 +1459,8 @@ async function loadSatelliteMonitoring() {
                                 id,
                                 messageType,
                                 observations: details.observations || 0,
+                                firstSeen: details.first_seen || null,
+                                lastSeen: details.last_seen || null,
                                 ageSeconds,
                                 current: ageSeconds <= 60
                             });
@@ -1458,9 +1475,13 @@ async function loadSatelliteMonitoring() {
                     const totalCount = uniqueSatellites.length;
 
                     return `
-                        <div style="border:1px solid var(--border-color,#8885);border-radius:12px;padding:15px;background:var(--card-bg,transparent);">
+                        <div data-satellite-system="${system}" style="border:1px solid var(--border-color,#8885);border-radius:12px;padding:15px;background:var(--card-bg,transparent);">
                             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-                                <strong style="font-size:16px;">${system}</strong>
+                                <button type="button"
+                                    onclick="window.toggleSatelliteDetails('${system}')"
+                                    class="satellite-toggle-arrow" style="background:none;border:0;padding:0;color:inherit;font-size:16px;font-weight:700;cursor:pointer;">
+                                    ${system} <span style="font-size:12px;">${window.expandedSatelliteSystems.has(system) ? "▲" : "▼"}</span>
+                                </button>
                                 <span style="font-size:11px;padding:4px 9px;border-radius:20px;background:${currentCount ? '#dcfce7' : '#e5e7eb'};color:${currentCount ? '#166534' : '#4b5563'};">
                                     ${currentCount ? "Receiving" : "No recent data"}
                                 </span>
@@ -1488,6 +1509,44 @@ async function loadSatelliteMonitoring() {
 
                             <div class="status-sub" style="margin-top:12px;">
                                 RTCM: ${types.map(t => escapeHtml(t)).join(", ")}
+                            </div>
+
+                            <div class="satellite-details" style="display:${window.expandedSatelliteSystems.has(system) ? "block" : "none"};margin-top:14px;overflow-x:auto;">
+                                    <table style="width:100%;border-collapse:collapse;font-size:12px;text-align:left;">
+                                        <thead>
+                                            <tr style="border-bottom:1px solid var(--border-color,#8885);">
+                                                <th style="padding:8px 5px;">Satellite</th>
+                                                <th style="padding:8px 5px;">Observations</th>
+                                                <th style="padding:8px 5px;">First seen</th>
+                                                <th style="padding:8px 5px;">Last seen</th>
+                                                <th style="padding:8px 5px;">Status</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            ${uniqueSatellites.map(s => {
+                                                const formatTime = value => {
+                                                    if (!value) return "—";
+                                                    const date = new Date(
+                                                        value.endsWith("Z") ? value : value + "Z"
+                                                    );
+                                                    return Number.isNaN(date.getTime())
+                                                        ? "—"
+                                                        : date.toLocaleTimeString();
+                                                };
+                                                return `
+                                                    <tr style="border-bottom:1px solid var(--border-color,#8885);">
+                                                        <td style="padding:8px 5px;font-weight:600;">${escapeHtml(s.id)}</td>
+                                                        <td style="padding:8px 5px;">${s.observations}</td>
+                                                        <td style="padding:8px 5px;white-space:nowrap;">${formatTime(s.firstSeen)}</td>
+                                                        <td style="padding:8px 5px;white-space:nowrap;">${formatTime(s.lastSeen)}</td>
+                                                        <td style="padding:8px 5px;color:${s.current ? '#16a34a' : '#9ca3af'};">
+                                                            ${s.current ? "Receiving" : "No recent data"}
+                                                        </td>
+                                                    </tr>
+                                                `;
+                                            }).join("")}
+                                        </tbody>
+                                    </table>
                             </div>
                         </div>
                     `;
