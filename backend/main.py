@@ -9,6 +9,7 @@ import json
 import re
 import time
 import os
+import math
 from supabase import create_client, Client
 
 from pyrtcm import RTCMReader, RTCM_DATA_FIELDS, datadesc
@@ -764,6 +765,395 @@ live_client = None
 live_thread = None
 live_stop_event = Event()
 
+# PSIR: broadcast ephemeris storage
+ephemeris_lock = Lock()
+psir_station = {"station_id": None, "x": None, "y": None, "z": None, "height": None, "received_at": None}
+
+def psir_ecef_to_geodetic(x, y, z):
+    """Convert WGS84 ECEF coordinates to latitude, longitude and height."""
+    a = 6378137.0
+    f = 1.0 / 298.257223563
+    e2 = f * (2.0 - f)
+
+    lon = math.atan2(y, x)
+    p = math.hypot(x, y)
+    lat = math.atan2(z, p * (1.0 - e2))
+
+    for _ in range(12):
+        sin_lat = math.sin(lat)
+        n = a / math.sqrt(1.0 - e2 * sin_lat * sin_lat)
+        height = p / max(math.cos(lat), 1e-12) - n
+        updated = math.atan2(z, p * (1.0 - e2 * n / (n + height)))
+        if abs(updated - lat) < 1e-12:
+            lat = updated
+            break
+        lat = updated
+
+    sin_lat = math.sin(lat)
+    n = a / math.sqrt(1.0 - e2 * sin_lat * sin_lat)
+    height = p / max(math.cos(lat), 1e-12) - n
+
+    return {
+        "latitude": math.degrees(lat),
+        "longitude": math.degrees(lon),
+        "height": height,
+    }
+
+
+def psir_gps_satellite_position(fields, utc_now=None):
+    """Calculate GPS satellite ECEF position from RTCM 1019 broadcast ephemeris."""
+    from datetime import datetime, timezone
+
+    f = fields
+    required = [
+        "DF076", "DF079", "DF081", "DF086", "DF087", "DF088",
+        "DF089", "DF090", "DF091", "DF092", "DF093", "DF094",
+        "DF095", "DF096", "DF097", "DF098", "DF099", "DF100",
+    ]
+    if any(f.get(k) is None for k in required):
+        raise ValueError("Incomplete GPS ephemeris")
+
+    now = utc_now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    gps_epoch = datetime(1980, 1, 6, tzinfo=timezone.utc)
+    elapsed = (now - gps_epoch).total_seconds() + 18.0  # GPS-UTC offset (18 seconds)
+    current_week = int(elapsed // 604800)
+    tow = elapsed - current_week * 604800
+
+    eph_week = int(float(f["DF076"]))
+    # Resolve the 10-bit GPS week rollover against the current week.
+    while eph_week - current_week > 512:
+        eph_week -= 1024
+    while current_week - eph_week > 512:
+        eph_week += 1024
+
+    toe = float(f["DF093"])
+    tk = tow - toe
+    if tk > 302400:
+        tk -= 604800
+    elif tk < -302400:
+        tk += 604800
+
+    mu = 3.986005e14
+    omega_e = 7.2921151467e-5
+    sqrt_a = float(f["DF092"])
+    a = sqrt_a * sqrt_a
+    e = float(f["DF090"])
+    n0 = math.sqrt(mu / (a ** 3))
+    n = n0 + float(f["DF087"])
+    M = float(f["DF088"]) + n * tk
+
+    E = M
+    for _ in range(20):
+        next_E = E - (E - e * math.sin(E) - M) / (1.0 - e * math.cos(E))
+        if abs(next_E - E) < 1e-13:
+            E = next_E
+            break
+        E = next_E
+
+    v = math.atan2(math.sqrt(1.0 - e * e) * math.sin(E), math.cos(E) - e)
+    phi = v + float(f["DF099"])
+    two_phi = 2.0 * phi
+
+    du = float(f["DF089"]) * math.cos(two_phi) + float(f["DF091"]) * math.sin(two_phi)
+    dr = float(f["DF086"]) * math.cos(two_phi) + float(f["DF098"]) * math.sin(two_phi)
+    di = float(f["DF094"]) * math.cos(two_phi) + float(f["DF096"]) * math.sin(two_phi)
+
+    u = phi + du
+    r = a * (1.0 - e * math.cos(E)) + dr
+    inc = float(f["DF097"]) + float(f["DF079"]) * tk + di
+
+    x_orbit = r * math.cos(u)
+    y_orbit = r * math.sin(u)
+    omega = (
+        float(f["DF095"])
+        + (float(f["DF100"]) - omega_e) * tk
+        - omega_e * toe
+    )
+
+    return {
+        "x": x_orbit * math.cos(omega) - y_orbit * math.cos(inc) * math.sin(omega),
+        "y": x_orbit * math.sin(omega) + y_orbit * math.cos(inc) * math.cos(omega),
+        "z": y_orbit * math.sin(inc),
+        "tk_seconds": tk,
+        "gps_week": eph_week,
+    }
+
+
+def psir_galileo_satellite_position(fields, utc_now=None):
+    """Calculate Galileo satellite ECEF position from RTCM 1046 ephemeris."""
+    from datetime import datetime, timezone
+
+    f = fields
+    required = [
+        "DF289", "DF292", "DF293", "DF297", "DF298", "DF299",
+        "DF300", "DF301", "DF302", "DF303", "DF304", "DF305",
+        "DF306", "DF307", "DF308", "DF309", "DF310", "DF311",
+    ]
+    if any(f.get(k) is None for k in required):
+        raise ValueError("Incomplete Galileo ephemeris")
+
+    now = utc_now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    # GST epoch: 1999-08-22 00:00:00 GST.
+    # GST is aligned to UTC with a 13-second offset at the GST epoch.
+    gst_epoch_utc = datetime(1999, 8, 22, 0, 0, tzinfo=timezone.utc)
+    gst_elapsed = (now - gst_epoch_utc).total_seconds() + 13.0
+    current_week = int(gst_elapsed // 604800)
+    tow = gst_elapsed - current_week * 604800
+
+    eph_week = int(float(f["DF289"]))
+    while eph_week - current_week > 2048:
+        eph_week -= 4096
+    while current_week - eph_week > 2048:
+        eph_week += 4096
+
+    toe = float(f["DF304"])
+    tk = tow - toe
+    if tk > 302400:
+        tk -= 604800
+    elif tk < -302400:
+        tk += 604800
+
+    mu = 3.986004418e14
+    omega_e = 7.2921151467e-5
+    a = float(f["DF303"]) ** 2
+    e = float(f["DF301"])
+    n = math.sqrt(mu / (a ** 3)) + float(f["DF298"])
+    M = float(f["DF299"]) + n * tk
+
+    E = M
+    for _ in range(20):
+        next_E = E - (E - e * math.sin(E) - M) / (1.0 - e * math.cos(E))
+        if abs(next_E - E) < 1e-13:
+            E = next_E
+            break
+        E = next_E
+
+    v = math.atan2(math.sqrt(1.0 - e * e) * math.sin(E), math.cos(E) - e)
+    phi = v + float(f["DF310"])
+    two_phi = 2.0 * phi
+
+    u = phi + float(f["DF300"]) * math.cos(two_phi) + float(f["DF302"]) * math.sin(two_phi)
+    r = a * (1.0 - e * math.cos(E)) + float(f["DF297"]) * math.cos(two_phi) + float(f["DF309"]) * math.sin(two_phi)
+    inc = float(f["DF308"]) + float(f["DF292"]) * tk + float(f["DF305"]) * math.cos(two_phi) + float(f["DF307"]) * math.sin(two_phi)
+
+    x_orbit = r * math.cos(u)
+    y_orbit = r * math.sin(u)
+    omega = float(f["DF306"]) + (float(f["DF311"]) - omega_e) * tk - omega_e * toe
+
+    return {
+        "x": x_orbit * math.cos(omega) - y_orbit * math.cos(inc) * math.sin(omega),
+        "y": x_orbit * math.sin(omega) + y_orbit * math.cos(inc) * math.cos(omega),
+        "z": y_orbit * math.sin(inc),
+        "tk_seconds": tk,
+        "gst_week": eph_week,
+    }
+
+
+def psir_beidou_satellite_position(fields, satellite_id=None, utc_now=None):
+    """Calculate BeiDou satellite ECEF position from RTCM 1042 ephemeris."""
+    from datetime import datetime, timezone
+
+    f = fields
+    required = [
+        "DF489", "DF491", "DF493", "DF494", "DF495", "DF496",
+        "DF498", "DF499", "DF500", "DF501", "DF502", "DF503",
+        "DF504", "DF505", "DF506", "DF507", "DF508", "DF509",
+        "DF510", "DF511", "DF512",
+    ]
+    if any(f.get(k) is None for k in required):
+        raise ValueError("Incomplete BeiDou ephemeris")
+
+    now = utc_now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    # BDT epoch is 2006-01-01. BDT is currently UTC + 4 seconds.
+    bdt_epoch = datetime(2006, 1, 1, tzinfo=timezone.utc)
+    bdt_elapsed = (now - bdt_epoch).total_seconds() + 4.0
+    current_week = int(bdt_elapsed // 604800)
+    tow = bdt_elapsed - current_week * 604800
+
+    eph_week = int(float(f["DF489"]))
+    while eph_week - current_week > 512:
+        eph_week -= 1024
+    while current_week - eph_week > 512:
+        eph_week += 1024
+
+    toe = float(f["DF505"])
+    tk = tow - toe
+    if tk > 302400:
+        tk -= 604800
+    elif tk < -302400:
+        tk += 604800
+
+    mu = 3.986004418e14
+    omega_e = 7.2921150e-5
+    a = float(f["DF504"]) ** 2
+    e = float(f["DF502"])
+    n = math.sqrt(mu / (a ** 3)) + float(f["DF499"])
+    M = float(f["DF500"]) + n * tk
+
+    E = M
+    for _ in range(20):
+        next_E = E - (E - e * math.sin(E) - M) / (1.0 - e * math.cos(E))
+        if abs(next_E - E) < 1e-13:
+            E = next_E
+            break
+        E = next_E
+
+    v = math.atan2(math.sqrt(1.0 - e * e) * math.sin(E), math.cos(E) - e)
+    phi = v + float(f["DF511"])
+    two_phi = 2.0 * phi
+
+    u = phi + float(f["DF501"]) * math.cos(two_phi) + float(f["DF503"]) * math.sin(two_phi)
+    r = a * (1.0 - e * math.cos(E)) + float(f["DF498"]) * math.cos(two_phi) + float(f["DF510"]) * math.sin(two_phi)
+    inc = float(f["DF509"]) + float(f["DF491"]) * tk + float(f["DF506"]) * math.cos(two_phi) + float(f["DF508"]) * math.sin(two_phi)
+
+    x_orbit = r * math.cos(u)
+    y_orbit = r * math.sin(u)
+    omega = float(f["DF507"]) + (float(f["DF512"]) - omega_e) * tk - omega_e * toe
+
+    # BeiDou GEO satellites require the additional Earth-rotation tilt transform.
+    # GEO PRNs 1-5 are treated separately; other PRNs use the standard MEO/IGSO model.
+    is_geo = satellite_id is not None and int(satellite_id) in {1, 2, 3, 4, 5}
+    if is_geo:
+        xg = x_orbit * math.cos(omega) - y_orbit * math.cos(inc) * math.sin(omega)
+        yg = x_orbit * math.sin(omega) + y_orbit * math.cos(inc) * math.cos(omega)
+        zg = y_orbit * math.sin(inc)
+        angle = omega_e * tk
+        tilt = math.radians(-5.0)
+        return {
+            "x": xg * math.cos(angle) + yg * math.sin(angle) * math.cos(tilt) + zg * math.sin(angle) * math.sin(tilt),
+            "y": -xg * math.sin(angle) + yg * math.cos(angle) * math.cos(tilt) + zg * math.cos(angle) * math.sin(tilt),
+            "z": -yg * math.sin(tilt) + zg * math.cos(tilt),
+            "tk_seconds": tk,
+            "bdt_week": eph_week,
+            "orbit_type": "GEO",
+        }
+
+    return {
+        "x": x_orbit * math.cos(omega) - y_orbit * math.cos(inc) * math.sin(omega),
+        "y": x_orbit * math.sin(omega) + y_orbit * math.cos(inc) * math.cos(omega),
+        "z": y_orbit * math.sin(inc),
+        "tk_seconds": tk,
+        "bdt_week": eph_week,
+        "orbit_type": "MEO/IGSO",
+    }
+
+
+def psir_glonass_satellite_position(fields, utc_now=None):
+    """Propagate GLONASS ECEF state using broadcast position, velocity and acceleration."""
+    from datetime import datetime, timezone
+
+    f = fields
+    required = ["DF107", "DF110", "DF111", "DF112", "DF113",
+                "DF114", "DF115", "DF116", "DF117", "DF118", "DF119"]
+    if any(f.get(k) is None for k in required):
+        raise ValueError("Incomplete GLONASS ephemeris")
+
+    now = utc_now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    # GLONASS broadcast epoch is expressed as Moscow time.
+    utc_seconds = (
+        now.hour * 3600 + now.minute * 60 + now.second
+        + now.microsecond / 1e6
+    )
+    moscow_seconds = (utc_seconds + 3 * 3600) % 86400
+    tk = moscow_seconds - float(f["DF107"])
+    if tk > 43200:
+        tk -= 86400
+    elif tk < -43200:
+        tk += 86400
+
+    # Broadcast state vectors are in km, km/s and km/s².
+    x0, y0, z0 = (float(f[k]) * 1000 for k in ("DF112", "DF115", "DF118"))
+    vx0, vy0, vz0 = (float(f[k]) * 1000 for k in ("DF111", "DF114", "DF117"))
+    ax_b, ay_b, az_b = (float(f[k]) * 1000 for k in ("DF113", "DF116", "DF119"))
+
+    mu = 3.9860044e14
+    ae = 6378136.0
+    omega = 7.292115e-5
+    j2 = 1.0826257e-3
+
+    # Integrate the GLONASS equations of motion using RK4.
+    def derivative(state):
+        x, y, z, vx, vy, vz = state
+        r2 = x*x + y*y + z*z
+        r = math.sqrt(r2)
+        r3 = r2 * r
+        z_ratio = (z*z) / r2
+        common = -mu / r3
+        j2_factor = 1.5 * j2 * mu * ae*ae / (r2*r3)
+        ax = common*x + j2_factor*x*(1 - 5*z_ratio) + omega*omega*x + 2*omega*vy + ax_b
+        ay = common*y + j2_factor*y*(1 - 5*z_ratio) + omega*omega*y - 2*omega*vx + ay_b
+        az = common*z + j2_factor*z*(3 - 5*z_ratio) + az_b
+        return (vx, vy, vz, ax, ay, az)
+
+    state = (x0, y0, z0, vx0, vy0, vz0)
+    remaining = tk
+    while abs(remaining) > 1e-9:
+        h = math.copysign(min(30.0, abs(remaining)), remaining)
+        k1 = derivative(state)
+        s2 = tuple(a + h*b/2 for a, b in zip(state, k1))
+        k2 = derivative(s2)
+        s3 = tuple(a + h*b/2 for a, b in zip(state, k2))
+        k3 = derivative(s3)
+        s4 = tuple(a + h*b for a, b in zip(state, k3))
+        k4 = derivative(s4)
+        state = tuple(
+            a + h*(b + 2*c + 2*d + e)/6
+            for a, b, c, d, e in zip(state, k1, k2, k3, k4)
+        )
+        remaining -= h
+
+    return {
+        "x": state[0], "y": state[1], "z": state[2],
+        "tk_seconds": tk,
+        "orbit_type": "GLONASS ECEF numerical",
+    }
+
+
+def psir_satellite_elevation(satellite, station):
+    """Calculate satellite elevation above a reference station in degrees."""
+    x, y, z = station["x"], station["y"], station["z"]
+    geo = psir_ecef_to_geodetic(x, y, z)
+    lat = math.radians(geo["latitude"])
+    lon = math.radians(geo["longitude"])
+
+    dx = satellite["x"] - x
+    dy = satellite["y"] - y
+    dz = satellite["z"] - z
+
+    east = -math.sin(lon) * dx + math.cos(lon) * dy
+    north = (
+        -math.sin(lat) * math.cos(lon) * dx
+        - math.sin(lat) * math.sin(lon) * dy
+        + math.cos(lat) * dz
+    )
+    up = (
+        math.cos(lat) * math.cos(lon) * dx
+        + math.cos(lat) * math.sin(lon) * dy
+        + math.sin(lat) * dz
+    )
+    return math.degrees(math.atan2(up, math.hypot(east, north)))
+
+
+ephemeris_store = {
+    "1019": {},
+    "1020": {},
+    "1042": {},
+    "1046": {},
+}
+
+
 live_state = {
     "status": "DISCONNECTED",
     "source": "NXRTK-MSM5",
@@ -1040,6 +1430,45 @@ def update_live_frame(frame):
 
         if parsed is not None:
             fields = parsed_to_fields(parsed, gps_week=gps_week)
+            # PSIR: capture reference station coordinates from RTCM 1006
+            if message_type in (1005, 1006):
+                try:
+                    x = float(getattr(parsed, "DF025"))
+                    y = float(getattr(parsed, "DF026"))
+                    z = float(getattr(parsed, "DF027"))
+
+                    psir_station.update({
+                        "station_id": getattr(parsed, "DF003", None),
+                        "x": x,
+                        "y": y,
+                        "z": z,
+                        "height": getattr(parsed, "DF028", None),
+                        "received_at": now,
+                    })
+                except (AttributeError, TypeError, ValueError):
+                    pass
+            # PSIR: retain broadcast ephemeris per satellite
+            ephemeris_id_fields = {
+                1019: "DF009",
+                1020: "DF038",
+                1042: "DF488",
+                1046: "DF252",
+            }
+
+            satellite_field = ephemeris_id_fields.get(message_type)
+
+            if satellite_field:
+                satellite_number = getattr(parsed, satellite_field, None)
+
+                if satellite_number is not None:
+                    satellite_key = str(int(satellite_number))
+
+                    with ephemeris_lock:
+                        ephemeris_store[str(message_type)][satellite_key] = {
+                            "fields": fields,
+                            "received_at": now,
+                        }
+
             decode_status = "VALID"
 
             satellite_ids = extract_satellite_ids(parsed, message_type)
@@ -1264,6 +1693,158 @@ def shutdown():
 # =========================================================
 # LIVE STATUS
 # =========================================================
+
+@app.get("/api/psir/ephemeris")
+def psir_ephemeris_status():
+    with ephemeris_lock:
+        result = {
+            message_type: {
+                "satellite_count": len(satellites),
+                "satellites": {
+                    satellite_id: {
+                        "received_at": data["received_at"],
+                        "fields": data["fields"],
+                    }
+                    for satellite_id, data in satellites.items()
+                },
+            }
+            for message_type, satellites in ephemeris_store.items()
+        }
+
+    return {
+        "feature": "PSIR",
+        "status": "COLLECTING",
+        "station": dict(psir_station),
+        "ephemeris": result,
+    }
+
+@app.get("/api/psir/visibility")
+def psir_visibility_status():
+    from datetime import datetime, timezone, timedelta
+
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(seconds=60)
+    freshness_cutoff = now - timedelta(hours=4)
+
+    msm_map = {
+        "1071": ("GPS", "1019", "G", psir_gps_satellite_position),
+        "1072": ("GPS", "1019", "G", psir_gps_satellite_position),
+        "1073": ("GPS", "1019", "G", psir_gps_satellite_position),
+        "1074": ("GPS", "1019", "G", psir_gps_satellite_position),
+        "1075": ("GPS", "1019", "G", psir_gps_satellite_position),
+        "1076": ("GPS", "1019", "G", psir_gps_satellite_position),
+        "1077": ("GPS", "1019", "G", psir_gps_satellite_position),
+        "1081": ("GLONASS", "1020", "R", None),
+        "1082": ("GLONASS", "1020", "R", None),
+        "1083": ("GLONASS", "1020", "R", None),
+        "1084": ("GLONASS", "1020", "R", None),
+        "1085": ("GLONASS", "1020", "R", None),
+        "1086": ("GLONASS", "1020", "R", None),
+        "1087": ("GLONASS", "1020", "R", None),
+        "1091": ("Galileo", "1046", "E", psir_galileo_satellite_position),
+        "1092": ("Galileo", "1046", "E", psir_galileo_satellite_position),
+        "1093": ("Galileo", "1046", "E", psir_galileo_satellite_position),
+        "1094": ("Galileo", "1046", "E", psir_galileo_satellite_position),
+        "1095": ("Galileo", "1046", "E", psir_galileo_satellite_position),
+        "1096": ("Galileo", "1046", "E", psir_galileo_satellite_position),
+        "1097": ("Galileo", "1046", "E", psir_galileo_satellite_position),
+        "1121": ("BeiDou", "1042", "C", psir_beidou_satellite_position),
+        "1122": ("BeiDou", "1042", "C", psir_beidou_satellite_position),
+        "1123": ("BeiDou", "1042", "C", psir_beidou_satellite_position),
+        "1124": ("BeiDou", "1042", "C", psir_beidou_satellite_position),
+        "1125": ("BeiDou", "1042", "C", psir_beidou_satellite_position),
+        "1126": ("BeiDou", "1042", "C", psir_beidou_satellite_position),
+        "1127": ("BeiDou", "1042", "C", psir_beidou_satellite_position),
+    }
+
+    with ephemeris_lock:
+        eph_snapshot = {
+            msg: {sat: dict(data) for sat, data in sats.items()}
+            for msg, sats in ephemeris_store.items()
+        }
+    with live_lock:
+        tracking_snapshot = {
+            msg: {sat: dict(data) for sat, data in sats.items()}
+            for msg, sats in live_state["satellite_tracking"].items()
+        }
+    station = dict(psir_station)
+
+    result = {}
+    for message_type, (system, eph_type, prefix, calculator) in msm_map.items():
+        observed = tracking_snapshot.get(message_type, {})
+        received = sorted(
+            sat for sat, data in observed.items()
+            if data.get("last_seen")
+            and datetime.fromisoformat(data["last_seen"]).replace(tzinfo=timezone.utc) >= cutoff
+        )
+
+        if calculator is None:
+            result[message_type] = {
+                "system": system,
+                "status": "AWAITING_VALIDATION",
+                "reason": "GLONASS propagation requires fresh ephemeris validation.",
+                "visible": [],
+                "received": received,
+                "potentially_not_received": [],
+                "visible_count": None,
+                "received_count": len(received),
+            }
+            continue
+
+        if not all(station.get(k) is not None for k in ("x", "y", "z")):
+            result[message_type] = {
+                "system": system, "status": "WAITING_FOR_STATION",
+                "visible": [], "received": received,
+                "potentially_not_received": [],
+                "visible_count": 0, "received_count": len(received),
+            }
+            continue
+
+        visible = []
+        errors = []
+        for sat, data in eph_snapshot.get(eph_type, {}).items():
+            try:
+                received_at = datetime.fromisoformat(data["received_at"]).replace(tzinfo=timezone.utc)
+                if received_at < freshness_cutoff:
+                    continue
+                fields = {item["field"]: item["value"] for item in data["fields"]}
+                position = (
+                    calculator(fields, satellite_id=int(sat), utc_now=now)
+                    if system == "BeiDou"
+                    else calculator(fields, utc_now=now)
+                )
+                elevation = psir_satellite_elevation(position, station)
+                if elevation >= 10.0:
+                    visible.append({
+                        "satellite": prefix + str(sat),
+                        "elevation_degrees": round(elevation, 1),
+                    })
+            except Exception as exc:
+                errors.append({"satellite": prefix + str(sat), "error": str(exc)})
+
+        visible_ids = {item["satellite"] for item in visible}
+        received_ids = set(received)
+        result[message_type] = {
+            "system": system,
+            "status": "ACTIVE" if visible or received else "COLLECTING",
+            "elevation_mask_degrees": 10,
+            "visible": sorted(visible, key=lambda x: x["satellite"]),
+            "received": received,
+            "potentially_not_received": sorted(visible_ids - received_ids),
+            "visible_count": len(visible),
+            "received_count": len(received),
+            "calculation_errors": errors,
+        }
+
+    return {
+        "feature": "PSIR",
+        "generated_at": now.isoformat(),
+        "observation_window_seconds": 60,
+        "ephemeris_max_age_hours": 4,
+        "station": station,
+        "message_types": result,
+    }
+
 
 @app.get("/api/live/status")
 def live_status():

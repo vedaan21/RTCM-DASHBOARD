@@ -373,6 +373,42 @@ th {
         flex-direction: column;
     }
 }
+
+/* PSIR popup - independent from Satellite Monitoring */
+.psir-open-btn {
+    background: #2563eb; color: white; border: 0; border-radius: 8px;
+    padding: 11px 16px; font-weight: 600; cursor: pointer;
+}
+.psir-open-btn:hover { background: #1d4ed8; }
+.psir-modal {
+    display: none; position: fixed; inset: 0; z-index: 9999;
+    background: rgba(0,0,0,.68); padding: 20px; overflow-y: auto;
+}
+.psir-modal.open { display: flex; align-items: flex-start; justify-content: center; }
+.psir-modal-content {
+    background: var(--card-bg, #fff); color: var(--text-color, #222);
+    width: min(1100px, 100%); margin: 25px auto; padding: 22px;
+    border-radius: 14px; max-height: calc(100vh - 90px); overflow-y: auto;
+    box-shadow: 0 15px 50px rgba(0,0,0,.3);
+}
+.psir-modal-header { display:flex; justify-content:space-between; align-items:center; gap:15px; margin-bottom:18px; }
+.psir-close-btn { border:1px solid #999; border-radius:7px; padding:8px 12px; background:transparent; color:inherit; cursor:pointer; }
+.psir-summary { display:flex; flex-wrap:wrap; gap:10px; margin:12px 0 18px; }
+.psir-stat { border:1px solid #8885; border-radius:9px; padding:10px 14px; min-width:130px; }
+.psir-stat strong { display:block; font-size:20px; margin-top:4px; }
+.psir-table-wrap { overflow-x:auto; }
+.psir-table { width:100%; border-collapse:collapse; font-size:13px; }
+.psir-table th, .psir-table td { border-bottom:1px solid #8884; padding:10px 9px; text-align:left; white-space:nowrap; }
+.psir-table th { position:sticky; top:0; background:var(--card-bg, #fff); }
+.psir-table tr:hover { background:rgba(127,127,127,.08); }
+.psir-status-wait { color:#b7791f; font-weight:600; }
+.psir-status-active { color:#16834a; font-weight:600; }
+.psir-sat-list { white-space:normal !important; min-width:130px; max-width:260px; }
+@media(max-width:650px) {
+    .psir-modal { padding:8px; }
+    .psir-modal-content { padding:13px; margin:8px auto; max-height:calc(100vh - 32px); }
+    .psir-modal-header { align-items:flex-start; }
+}
 </style>
 </head>
 
@@ -566,6 +602,34 @@ th {
             <div class="empty">
                 Waiting for satellite observations...
             </div>
+        </div>
+    </div>
+
+    <!-- PSIR: separate ideal satellite visibility panel -->
+    <div class="card" id="psirLauncherCard">
+        <div class="card-title">PSIR – Ideal Satellites</div>
+        <div class="status-sub" style="margin-bottom:12px;">
+            Compare geometrically visible satellites with RTCM MSM observations.
+        </div>
+        <button type="button" class="psir-open-btn" onclick="openPSIRModal()">
+            Open PSIR Satellite Analysis
+        </button>
+    </div>
+
+    <div id="psirModal" class="psir-modal" aria-hidden="true">
+        <div class="psir-modal-content">
+            <div class="psir-modal-header">
+                <div>
+                    <div class="card-title">PSIR – Ideal Satellite Analysis</div>
+                    <div class="status-sub">10° elevation mask · 60-second observation window</div>
+                </div>
+                <button type="button" class="psir-close-btn" onclick="closePSIRModal()">Close ✕</button>
+            </div>
+            <div id="psirSummary" class="psir-summary">Loading satellite analysis...</div>
+            <div id="psirTableContainer" class="psir-table-wrap">
+                <div class="empty">Waiting for PSIR data...</div>
+            </div>
+            <div id="psirUpdated" class="status-sub" style="margin-top:12px;"></div>
         </div>
     </div>
 
@@ -2750,6 +2814,100 @@ async function refreshDashboard() {
 
 refreshDashboard();
 
+
+// PSIR popup: separate data view; does not alter Satellite Monitoring.
+let psirRefreshTimer = null;
+let psirLoading = false;
+
+function openPSIRModal() {
+    const modal = document.getElementById("psirModal");
+    modal.classList.add("open");
+    modal.setAttribute("aria-hidden", "false");
+    loadPSIRVisibility();
+    if (psirRefreshTimer) clearInterval(psirRefreshTimer);
+    psirRefreshTimer = setInterval(loadPSIRVisibility, 5000);
+}
+
+function closePSIRModal() {
+    const modal = document.getElementById("psirModal");
+    modal.classList.remove("open");
+    modal.setAttribute("aria-hidden", "true");
+    if (psirRefreshTimer) {
+        clearInterval(psirRefreshTimer);
+        psirRefreshTimer = null;
+    }
+}
+
+function psirEscape(value) {
+    return String(value ?? "").replace(/[&<>"']/g, ch => ({
+        "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"
+    })[ch]);
+}
+
+async function loadPSIRVisibility() {
+    if (psirLoading || !document.getElementById("psirModal").classList.contains("open")) return;
+    psirLoading = true;
+    try {
+        const response = await fetch("https://rtcm-dashboard-backend.onrender.com/api/psir/visibility?ts=" + Date.now(), {cache:"no-store"});
+        if (!response.ok) throw new Error("PSIR API returned HTTP " + response.status);
+        const data = await response.json();
+        const entries = Object.entries(data.message_types || {});
+        const active = entries.filter(([,v]) => v.status === "ACTIVE").length;
+        const waiting = entries.filter(([,v]) => v.status !== "ACTIVE").length;
+        const visibleTotal = entries.reduce((n,[,v]) => n + (v.visible_count || 0), 0);
+        const receivedTotal = entries.reduce((n,[,v]) => n + (v.received_count || 0), 0);
+
+        document.getElementById("psirSummary").innerHTML = `
+            <div class="psir-stat">MSM message types<strong>${entries.length}</strong></div>
+            <div class="psir-stat">Active calculations<strong>${active}</strong></div>
+            <div class="psir-stat">Geometrically visible satellite entries<strong>${visibleTotal}</strong></div>
+            <div class="psir-stat">Received satellite entries<strong>${receivedTotal}</strong></div>
+            <div class="psir-stat">Awaiting data / validation<strong>${waiting}</strong></div>`;
+
+        const rows = entries.map(([type,v]) => {
+            const visible = (v.visible || []).map(x =>
+                psirEscape(x.satellite) + " (" + psirEscape(x.elevation_degrees) + "°)"
+            ).join(", ") || "—";
+            const received = (v.received || []).map(psirEscape).join(", ") || "—";
+            const potential = (v.potentially_not_received || []).map(psirEscape).join(", ") || "—";
+            const status = v.status === "ACTIVE"
+                ? '<span class="psir-status-active">ACTIVE</span>'
+                : '<span class="psir-status-wait">' + psirEscape(v.status) + '</span>';
+            const reason = v.reason ? psirEscape(v.reason) : "";
+            return `<tr>
+                <td>${psirEscape(type)}</td>
+                <td>${psirEscape(v.system)}</td>
+                <td>${status}<div class="status-sub">${reason}</div></td>
+                <td class="psir-sat-list">${received}</td>
+                <td class="psir-sat-list">${potential}</td>
+                <td class="psir-sat-list">${visible}</td>
+            </tr>`;
+        }).join("");
+
+        document.getElementById("psirTableContainer").innerHTML = `
+            <table class="psir-table">
+                <thead><tr>
+                    <th>MSM Type</th><th>Constellation</th><th>Status</th>
+                    <th>RECEIVED SATELLITES (LAST 60 SEC)</th>
+                    <th>NOT RECEIVED SATELLITES</th>
+                    <th>GEOMETRICALLY VISIBLE (TOTAL)</th>
+                </tr></thead>
+                <tbody>${rows}</tbody>
+            </table>`;
+        document.getElementById("psirUpdated").textContent =
+            "Updated: " + new Date(data.generated_at).toLocaleString() +
+            " · Station ID: " + (data.station?.station_id ?? "unavailable");
+    } catch (error) {
+        document.getElementById("psirTableContainer").innerHTML =
+            '<div class="empty">Could not load PSIR data: ' + psirEscape(error.message) + '</div>';
+    } finally {
+        psirLoading = false;
+    }
+}
+
+document.addEventListener("keydown", event => {
+    if (event.key === "Escape") closePSIRModal();
+});
 </script>
 
 </body>
