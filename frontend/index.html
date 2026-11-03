@@ -1382,11 +1382,15 @@ async function loadSummary() {
 let selectedHistorySession = null;
 
 async function loadSatelliteMonitoring() {
-    const container = document.getElementById(
-        "satelliteMonitoringContainer"
-    );
-
+    const container = document.getElementById("satelliteMonitoringContainer");
     if (!container) return;
+
+    const systems = {
+        "107": "GPS",
+        "108": "GLONASS",
+        "109": "Galileo",
+        "112": "BeiDou"
+    };
 
     try {
         const response = await fetch(
@@ -1394,9 +1398,7 @@ async function loadSatelliteMonitoring() {
             { cache: "no-store" }
         );
 
-        if (!response.ok) {
-            throw new Error("Backend returned " + response.status);
-        }
+        if (!response.ok) throw new Error("Backend returned " + response.status);
 
         const data = await response.json();
         const tracking = data.satellite_tracking || {};
@@ -1404,80 +1406,107 @@ async function loadSatelliteMonitoring() {
             (a, b) => Number(a) - Number(b)
         );
 
-        if (messageTypes.length === 0) {
+        if (!messageTypes.length) {
             container.innerHTML = `
-                <div class="empty">
-                    Waiting for decoded MSM satellite observations...
-                </div>
-            `;
+                <div class="empty">Waiting for decoded MSM satellite observations...</div>`;
             return;
         }
 
         const now = Date.now();
 
-        container.innerHTML = messageTypes.map(messageType => {
-            const satellites = Object.entries(tracking[messageType] || {})
-                .map(([id, details]) => {
-                    const lastSeen = new Date(details.last_seen.endsWith("Z") ? details.last_seen : details.last_seen + "Z").getTime();
-                    const ageSeconds = Math.max(
-                        0,
-                        Math.floor((now - lastSeen) / 1000)
-                    );
-                    const current = ageSeconds <= 60;
+        const groups = {};
 
-                    return {
-                        id,
-                        observations: details.observations || 0,
-                        ageSeconds,
-                        current
-                    };
-                })
-                .sort((a, b) => a.id.localeCompare(b.id));
+        messageTypes.forEach(messageType => {
+            const prefix = messageType.substring(0, 3);
+            const system = systems[prefix] || "Other";
+            if (!groups[system]) groups[system] = [];
+            groups[system].push(messageType);
+        });
 
-            const currentCount = satellites.filter(
-                satellite => satellite.current
-            ).length;
+        container.innerHTML = `
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;">
+                ${Object.entries(groups).map(([system, types]) => {
+                    const satellites = [];
 
-            return `
-                <div style="margin-bottom:20px;">
-                    <div style="display:flex;justify-content:space-between;
-                                align-items:center;margin-bottom:10px;">
-                        <strong>RTCM ${messageType}</strong>
-                        <span class="status-sub">
-                            ${currentCount} current / ${satellites.length} tracked
-                        </span>
-                    </div>
+                    types.forEach(messageType => {
+                        Object.entries(tracking[messageType] || {}).forEach(([id, details]) => {
+                            const lastSeen = new Date(
+                                details.last_seen.endsWith("Z")
+                                    ? details.last_seen
+                                    : details.last_seen + "Z"
+                            ).getTime();
 
-                    <div style="display:grid;
-                                grid-template-columns:repeat(auto-fill,minmax(135px,1fr));
-                                gap:8px;">
-                        ${satellites.map(satellite => `
-                            <div style="padding:10px;border:1px solid var(--border-color, #444);
-                                        border-radius:8px;">
-                                <strong>${satellite.id}</strong>
-                                <div class="status-sub">
-                                    ${satellite.current ? "Current" : "No recent observation"}
-                                </div>
-                                <div class="status-sub">
-                                    Last seen: ${satellite.ageSeconds}s ago
-                                </div>
-                                <div class="status-sub">
-                                    Observations: ${satellite.observations}
-                                </div>
+                            const ageSeconds = Number.isFinite(lastSeen)
+                                ? Math.max(0, Math.floor((now - lastSeen) / 1000))
+                                : Infinity;
+
+                            satellites.push({
+                                id,
+                                messageType,
+                                observations: details.observations || 0,
+                                ageSeconds,
+                                current: ageSeconds <= 60
+                            });
+                        });
+                    });
+
+                    const uniqueSatellites = [...new Map(
+                        satellites.map(s => [s.messageType + ":" + s.id, s])
+                    ).values()];
+
+                    const currentCount = uniqueSatellites.filter(s => s.current).length;
+                    const totalCount = uniqueSatellites.length;
+
+                    return `
+                        <div style="border:1px solid var(--border-color,#8885);border-radius:12px;padding:15px;background:var(--card-bg,transparent);">
+                            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+                                <strong style="font-size:16px;">${system}</strong>
+                                <span style="font-size:11px;padding:4px 9px;border-radius:20px;background:${currentCount ? '#dcfce7' : '#e5e7eb'};color:${currentCount ? '#166534' : '#4b5563'};">
+                                    ${currentCount ? "Receiving" : "No recent data"}
+                                </span>
                             </div>
-                        `).join("")}
-                    </div>
-                </div>
-            `;
-        }).join("");
+
+                            <div style="display:flex;align-items:baseline;gap:6px;margin-bottom:5px;">
+                                <strong style="font-size:30px;line-height:1;">${currentCount}</strong>
+                                <span class="status-sub">/ ${totalCount} tracked</span>
+                            </div>
+
+                            <div style="height:6px;background:var(--border-color,#ddd);border-radius:10px;overflow:hidden;margin:12px 0;">
+                                <div style="height:100%;width:${totalCount ? currentCount / totalCount * 100 : 0}%;background:#16a34a;border-radius:10px;"></div>
+                            </div>
+
+                            <div class="status-sub" style="margin-bottom:9px;">Satellite IDs</div>
+
+                            <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                                ${uniqueSatellites.map(s => `
+                                    <span title="RTCM ${s.messageType} · ${s.observations} observations · ${s.ageSeconds === Infinity ? "Unknown" : s.ageSeconds + "s ago"}"
+                                        style="font-size:12px;font-weight:600;padding:5px 8px;border-radius:7px;background:${s.current ? '#dcfce7' : '#e5e7eb'};color:${s.current ? '#166534' : '#4b5563'};">
+                                        ${escapeHtml(s.id)}
+                                    </span>
+                                `).join("")}
+                            </div>
+
+                            <div class="status-sub" style="margin-top:12px;">
+                                RTCM: ${types.map(t => escapeHtml(t)).join(", ")}
+                            </div>
+                        </div>
+                    `;
+                }).join("")}
+            </div>
+
+            <div class="status-sub" style="margin-top:12px;">
+                <span style="color:#16a34a;">●</span> Observed within 60 seconds
+                &nbsp;&nbsp;
+                <span style="color:#9ca3af;">●</span> No recent observation
+            </div>
+        `;
 
     } catch (error) {
         container.innerHTML = `
             <div class="error">
                 Satellite monitoring could not be loaded:
-                ${error.message}
-            </div>
-        `;
+                ${escapeHtml(error.message)}
+            </div>`;
     }
 }
 
