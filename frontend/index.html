@@ -439,6 +439,230 @@ th {
 
 <div class="container">
 
+    <!-- =========================================
+         RTCM STREAM OVERVIEW
+    ========================================== -->
+
+    <div class="card">
+
+        <div class="card-title">
+            RTCM Stream Overview
+        </div>
+
+        <div class="overview">
+
+            <!-- NTRIP -->
+
+            <div class="stat">
+
+                <div class="stat-label">
+                    NTRIP
+                </div>
+
+                <div
+                    id="ntripStatus"
+                    class="stat-value">
+                    Checking...
+                </div>
+
+            </div>
+
+
+            <!-- RTCM STREAM -->
+
+            <div class="stat">
+
+                <div class="stat-label">
+                    RTCM Stream
+                </div>
+
+                <div
+                    id="streamStatus"
+                    class="stat-value">
+                    Checking...
+                </div>
+
+            </div>
+
+
+            <!-- DATA RECEIVED -->
+
+            <div class="stat">
+
+                <div class="stat-label">
+                    Data Received
+                </div>
+
+                <div
+                    id="dataReceived"
+                    class="stat-value">
+                    —
+                </div>
+
+            </div>
+
+        </div>
+
+    </div>
+
+
+    <!-- =========================================
+         CONNECTION STATUS
+    ========================================== -->
+
+    <div class="card">
+
+        <div class="card-title">
+            Connection Status
+        </div>
+
+        <div class="status-grid">
+
+            <div class="status-card">
+
+                <div class="status-title">
+                    NTRIP Caster
+                </div>
+
+                <div
+                    id="ntripStatusDetail"
+                    class="status-value gray">
+                    Checking...
+                </div>
+
+                <div
+                    id="ntripStatusSub"
+                    class="status-sub">
+                    Checking NTRIP connection
+                </div>
+
+            </div>
+
+        </div>
+
+    </div>
+
+
+    <!-- =========================================
+         RTCM MESSAGE SUMMARY
+    ========================================== -->
+
+    <div class="card">
+
+        <div class="card-title">
+            RTCM Message Summary
+        </div>
+
+        <div
+            id="summaryDescription"
+            class="status-sub"
+            style="margin-bottom:15px;">
+
+            Detected RTCM message types in the live stream
+
+        </div>
+
+
+        <div
+            id="summaryError"
+            class="error"
+            style="display:none;">
+        </div>
+
+
+        <div
+            id="summaryContainer">
+
+            <div class="empty">
+
+                Waiting for RTCM messages...
+
+            </div>
+
+        </div>
+
+    </div>
+
+
+    <!-- =========================================
+         SATELLITE MONITORING
+    ========================================== -->
+
+    <div class="card">
+        <div class="card-title">
+            Satellite Monitoring
+        </div>
+
+        <div class="status-sub" style="margin-bottom:15px;">
+            Satellite observations tracked separately for each RTCM message type.
+            Monitoring window: 60 seconds.
+        </div>
+
+        <div id="satelliteMonitoringContainer">
+            <div class="empty">
+                Waiting for satellite observations...
+            </div>
+        </div>
+    </div>
+
+    <!-- PSIR: separate ideal satellite visibility panel -->
+    <div class="card" id="psirLauncherCard">
+        <div class="card-title">PSIR – Ideal Satellites</div>
+        <div class="status-sub" style="margin-bottom:12px;">
+            Compare geometrically visible satellites with RTCM MSM observations.
+        </div>
+        <button type="button" class="psir-open-btn" onclick="openPSIRModal()">
+            Open PSIR Satellite Analysis
+        </button>
+    </div>
+
+    <div id="psirModal" class="psir-modal" aria-hidden="true">
+        <div class="psir-modal-content">
+            <div class="psir-modal-header">
+                <div>
+                    <div class="card-title">PSIR – Ideal Satellite Analysis</div>
+                    <div class="status-sub">10° elevation mask · 60-second observation window</div>
+                </div>
+                <button type="button" class="psir-close-btn" onclick="closePSIRModal()">Close ✕</button>
+            </div>
+            <div id="psirSummary" class="psir-summary">Loading satellite analysis...</div>
+            <div id="psirTableContainer" class="psir-table-wrap">
+                <div class="empty">Waiting for PSIR data...</div>
+            </div>
+            <div id="psirUpdated" class="status-sub" style="margin-top:12px;"></div>
+        </div>
+    </div>
+
+
+    <!-- =========================================
+         HISTORY
+    ========================================== -->
+
+    <div
+        id="historyCard"
+        class="card">
+
+        <h2>History</h2>
+
+        <div
+            id="historyError"
+            class="error"
+            style="display:none;">
+        </div>
+
+        <div id="historyContainer">
+
+            <div class="empty">
+                Loading recorded sessions...
+            </div>
+
+        </div>
+
+    </div>
+
+
+    
+
 <!-- =========================================
          MESSAGE DETAILS
     ========================================== -->
