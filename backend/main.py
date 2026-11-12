@@ -2593,147 +2593,105 @@ def history_sessions():
     }
 
 
-@app.get("/api/history/session/{filename}")
-def history_session_messages(filename: str):
-    """
-    Return RTCM message types and counts for one recorded history session.
-    """
+def get_history_recording_paths(filename: str):
     if Path(filename).name != filename:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid recording filename"
-        )
+        raise HTTPException(status_code=400, detail="Invalid recording filename")
+
+    if filename.startswith("day_"):
+        date_text = filename[4:]
+        try:
+            datetime.strptime(date_text, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid History date")
+
+        sessions = history_sessions().get("sessions", [])
+        paths = []
+        seen = set()
+
+        for session in sessions:
+            name = session.get("file", "")
+            if session.get("date") != date_text or not name or name in seen:
+                continue
+            seen.add(name)
+            path = ensure_recording_local(name)
+            if path is not None:
+                paths.append(path)
+
+        if not paths:
+            raise HTTPException(status_code=404, detail="No recordings found for this date")
+        return date_text, paths
 
     path = ensure_recording_local(filename)
-
     if path is None:
-        raise HTTPException(
-            status_code=404,
-            detail="History recording not found in local cache or Supabase"
-        )
+        raise HTTPException(status_code=404, detail="History recording not found in local cache or Supabase")
+    return path.name, [path]
 
-    frames = read_rtcm_frames(path)
 
+@app.get("/api/history/session/{filename}")
+def history_session_messages(filename: str):
+    recording_label, paths = get_history_recording_paths(filename)
     counts = {}
+    total_frames = 0
 
-    for frame in frames:
-        message_type = get_message_type(frame)
+    for path in paths:
+        frames = read_rtcm_frames(path)
+        total_frames += len(frames)
+        for frame in frames:
+            mt = get_message_type(frame)
+            if mt is not None:
+                counts[mt] = counts.get(mt, 0) + 1
 
-        if message_type is None:
-            continue
-
-        counts[message_type] = (
-            counts.get(message_type, 0) + 1
-        )
-
-    messages = []
-
-    for message_type in sorted(counts):
-        messages.append({
-            "message_type": message_type,
-            "description": MESSAGE_DESCRIPTIONS.get(
-                message_type,
-                "Unknown RTCM message"
-            ),
-            "count": counts[message_type]
-        })
+    messages = [{
+        "message_type": mt,
+        "description": MESSAGE_DESCRIPTIONS.get(mt, "Unknown RTCM message"),
+        "count": counts[mt]
+    } for mt in sorted(counts)]
 
     return {
-        "recording": path.name,
-        "total_frames": len(frames),
+        "recording": recording_label,
+        "segments": len(paths),
+        "total_frames": total_frames,
         "messages": messages
     }
 
 
 @app.get("/api/history/session/{filename}/message/{message_type}")
 def history_session_message(filename: str, message_type: int):
-    """
-    Return full RTCM details for one message type
-    from one selected History recording.
-    """
-    if Path(filename).name != filename:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid recording filename"
-        )
-
-    path = ensure_recording_local(filename)
-
-    if path is None:
-        raise HTTPException(
-            status_code=404,
-            detail="History recording not found in local cache or Supabase"
-        )
-
-    frames = read_rtcm_frames(path)
-
+    recording_label, paths = get_history_recording_paths(filename)
     matching_frame = None
     gps_week = None
     message_count = 0
 
-    for frame in frames:
+    for path in paths:
+        for frame in read_rtcm_frames(path):
+            current_type = get_message_type(frame)
 
-        current_type = get_message_type(frame)
+            if current_type == 1019 and gps_week is None:
+                gps_parsed = decode_frame(frame)
+                if gps_parsed is not None and hasattr(gps_parsed, "DF076"):
+                    try:
+                        gps_week = expand_gps_week(int(getattr(gps_parsed, "DF076")))
+                    except (TypeError, ValueError):
+                        pass
 
-        if current_type == 1019 and gps_week is None:
-
-            gps_parsed = decode_frame(frame)
-
-            if (
-                gps_parsed is not None
-                and hasattr(gps_parsed, "DF076")
-            ):
-                try:
-                    gps_week = expand_gps_week(
-                        int(getattr(gps_parsed, "DF076"))
-                    )
-                except (TypeError, ValueError):
-                    pass
-
-        if current_type == message_type:
-
-            message_count += 1
-
-            if matching_frame is None:
-                matching_frame = frame
+            if current_type == message_type:
+                message_count += 1
+                if matching_frame is None:
+                    matching_frame = frame
 
     if matching_frame is None:
-        raise HTTPException(
-            status_code=404,
-            detail=(
-                f"RTCM message "
-                f"{message_type} not found "
-                f"in history recording"
-            )
-        )
+        raise HTTPException(status_code=404, detail=f"RTCM message {message_type} not found in history recording")
 
-    crc_valid = check_crc(
-        matching_frame
-    )
-
-    parsed = decode_frame(
-        matching_frame
-    )
-
-    fields = parsed_to_fields(
-        parsed,
-        gps_week=gps_week
-    )
+    parsed = decode_frame(matching_frame)
+    fields = parsed_to_fields(parsed, gps_week=gps_week)
 
     return {
-        "recording": path.name,
+        "recording": recording_label,
         "message_type": message_type,
-        "description": MESSAGE_DESCRIPTIONS.get(
-            message_type,
-            "Unknown RTCM message"
-        ),
+        "description": MESSAGE_DESCRIPTIONS.get(message_type, "Unknown RTCM message"),
         "count": message_count,
         "raw_size": len(matching_frame),
-        "crc": (
-            "VALID"
-            if crc_valid
-            else "INVALID"
-        ),
+        "crc": "VALID" if check_crc(matching_frame) else "INVALID",
         "decoder": "pyrtcm",
         "raw_hex": matching_frame.hex().upper(),
         "decoded_field_count": len(fields),

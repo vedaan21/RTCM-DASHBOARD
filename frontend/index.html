@@ -1733,58 +1733,68 @@ async function loadHistory() {
                     timeZone: "Asia/Kolkata"
                 }).format(new Date(dateKey + "T12:00:00+05:30"));
 
-            let recordingRows = "";
+            // Prefer five-minute segments when available to avoid double-counting
+            // if a separate daily recording also exists.
+            const autoSegments = daySessions.filter(
+                session => (session.file || "").startsWith("auto_")
+            );
+            const dailySessions = autoSegments.length ? autoSegments : daySessions;
 
-            for (const session of daySessions) {
-                const file = session.file || "";
-                const encodedFile = encodeURIComponent(file);
+            const totalBytes = dailySessions.reduce(
+                (sum, session) => sum + Number(session.size_bytes || 0), 0
+            );
+            const totalMessages = dailySessions.reduce(
+                (sum, session) => sum + Number(session.rtcm_messages || 0), 0
+            );
+            const totalCrcErrors = dailySessions.reduce(
+                (sum, session) => sum + Number(session.crc_errors || 0), 0
+            );
+            const totalDecodeErrors = dailySessions.reduce(
+                (sum, session) => sum + Number(session.decode_errors || 0), 0
+            );
+            const uniqueMessageTypes = new Set(
+                dailySessions.flatMap(session =>
+                    Object.keys(session.message_counts || {})
+                )
+            ).size;
 
-                const timeLabel = new Intl.DateTimeFormat("en-IN", {
-                    hour: "2-digit",
-                    minute: "2-digit",
-                    hour12: true,
-                    timeZone: "Asia/Kolkata"
-                }).format(new Date(session.modified_utc));
+            const dailyId = "day_" + dateKey;
+            const encodedDailyId = encodeURIComponent(dailyId);
 
-                const recordingType = file.startsWith("auto_")
-                    ? "5-minute RTCM recording"
-                    : "Daily RTCM recording";
-
-                recordingRows += `
-                    <div style="
-                        display:flex;
-                        justify-content:space-between;
-                        align-items:center;
-                        gap:12px;
-                        flex-wrap:wrap;
-                        padding:12px 0;
-                        border-top:1px solid var(--border-color, #ddd);
-                    ">
-                        <div>
-                            <strong>${recordingType}</strong>
-                            <div class="status-sub">
-                                Last updated: ${escapeHtml(timeLabel)}
-                            </div>
-                            <div class="status-sub">
-                                ${formatBytes(session.size_bytes || 0)}
-                                • ${formatNumber(session.rtcm_messages)} RTCM messages
-                                • ${formatNumber(session.message_types)} message types
-                            </div>
-                            <div class="status-sub">
-                                CRC Errors: ${formatNumber(session.crc_errors)}
-                                • Decode Errors: ${formatNumber(session.decode_errors)}
-                            </div>
+            let recordingRows = `
+                <div style="
+                    display:flex;
+                    justify-content:space-between;
+                    align-items:center;
+                    gap:12px;
+                    flex-wrap:wrap;
+                    padding:12px 0;
+                    border-top:1px solid var(--border-color, #ddd);
+                ">
+                    <div>
+                        <strong>Full-day RTCM Recording</strong>
+                        <div class="status-sub">
+                            ${dailySessions.length} recording segments combined
                         </div>
-
-                        <button
-                            type="button"
-                            class="history-open-btn"
-                            onclick="openHistorySession('${encodedFile}')">
-                            View Details
-                        </button>
+                        <div class="status-sub">
+                            ${formatBytes(totalBytes)}
+                            • ${formatNumber(totalMessages)} RTCM messages
+                            • ${formatNumber(uniqueMessageTypes)} message types
+                        </div>
+                        <div class="status-sub">
+                            CRC Errors: ${formatNumber(totalCrcErrors)}
+                            • Decode Errors: ${formatNumber(totalDecodeErrors)}
+                        </div>
                     </div>
-                `;
-            }
+
+                    <button
+                        type="button"
+                        class="history-open-btn"
+                        onclick="openHistorySession('${encodedDailyId}')">
+                        View Details
+                    </button>
+                </div>
+            `;
 
             sessionsHtml += `
                 <div class="card" style="margin-bottom:12px;">
@@ -1797,7 +1807,7 @@ async function loadHistory() {
                     ">
                         <strong>${escapeHtml(dateLabel)}</strong>
                         <span class="status-sub">
-                            ${daySessions.length} recording session${daySessions.length === 1 ? "" : "s"}
+                            Full-day recording
                         </span>
                     </div>
 
@@ -2034,10 +2044,13 @@ async function loadHistoryTimeline(encodedFile, messageType = "") {
     const file = decodeURIComponent(encodedFile);
     let date, startTime = "00:00", endTime = "23:59";
 
+    const virtualDayMatch = file.match(/^day_(\d{4})-(\d{2})-(\d{2})$/);
     const dailyMatch = file.match(/^(\d{4})-(\d{2})-(\d{2})\.bin$/);
     const autoMatch = file.match(/^auto_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})\.bin$/);
 
-    if (dailyMatch) {
+    if (virtualDayMatch) {
+        date = `${virtualDayMatch[1]}-${virtualDayMatch[2]}-${virtualDayMatch[3]}`;
+    } else if (dailyMatch) {
         date = `${dailyMatch[1]}-${dailyMatch[2]}-${dailyMatch[3]}`;
     } else if (autoMatch) {
         const startUtc = new Date(Date.UTC(
