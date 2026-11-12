@@ -1709,66 +1709,70 @@ async function loadHistory() {
             return;
         }
 
-        let sessionsHtml = "";
+        const sessionsByDate = new Map();
 
         for (const session of sessions) {
-            const file = session.file || "";
-            const encodedFile =
-                encodeURIComponent(file);
+            const dateKey = session.date || "Unknown date";
 
-            sessionsHtml += `
-                <div class="card" style="margin-bottom:12px;">
+            if (!sessionsByDate.has(dateKey)) {
+                sessionsByDate.set(dateKey, []);
+            }
+
+            sessionsByDate.get(dateKey).push(session);
+        }
+
+        let sessionsHtml = "";
+
+        for (const [dateKey, daySessions] of sessionsByDate) {
+            const dateLabel = dateKey === "Unknown date"
+                ? dateKey
+                : new Intl.DateTimeFormat("en-IN", {
+                    day: "numeric",
+                    month: "long",
+                    year: "numeric",
+                    timeZone: "Asia/Kolkata"
+                }).format(new Date(dateKey + "T12:00:00+05:30"));
+
+            let recordingRows = "";
+
+            for (const session of daySessions) {
+                const file = session.file || "";
+                const encodedFile = encodeURIComponent(file);
+
+                const timeLabel = new Intl.DateTimeFormat("en-IN", {
+                    hour: "2-digit",
+                    minute: "2-digit",
+                    hour12: true,
+                    timeZone: "Asia/Kolkata"
+                }).format(new Date(session.modified_utc));
+
+                const recordingType = file.startsWith("auto_")
+                    ? "5-minute RTCM recording"
+                    : "Daily RTCM recording";
+
+                recordingRows += `
                     <div style="
                         display:flex;
                         justify-content:space-between;
-                        align-items:flex-start;
+                        align-items:center;
                         gap:12px;
                         flex-wrap:wrap;
+                        padding:12px 0;
+                        border-top:1px solid var(--border-color, #ddd);
                     ">
                         <div>
-                            <strong>
-                                ${escapeHtml(new Intl.DateTimeFormat("en-IN", {
-                                    day: "numeric",
-                                    month: "long",
-                                    year: "numeric",
-                                    timeZone: "Asia/Kolkata"
-                                }).format(new Date(session.modified_utc)))}
-                            </strong>
-
+                            <strong>${recordingType}</strong>
                             <div class="status-sub">
-                                Last updated:
-                                ${escapeHtml(new Intl.DateTimeFormat("en-IN", {
-                                    hour: "2-digit",
-                                    minute: "2-digit",
-                                    hour12: true,
-                                    timeZone: "Asia/Kolkata"
-                                }).format(new Date(session.modified_utc)))}
+                                Last updated: ${escapeHtml(timeLabel)}
                             </div>
-
                             <div class="status-sub">
-                                ${formatBytes(
-                                    session.size_bytes || 0
-                                )}
-                                recorded •
-                                ${formatNumber(
-                                    session.rtcm_messages
-                                )}
-                                RTCM messages •
-                                ${formatNumber(
-                                    session.message_types
-                                )}
-                                message types
+                                ${formatBytes(session.size_bytes || 0)}
+                                • ${formatNumber(session.rtcm_messages)} RTCM messages
+                                • ${formatNumber(session.message_types)} message types
                             </div>
-
                             <div class="status-sub">
-                                CRC Errors:
-                                ${formatNumber(
-                                    session.crc_errors
-                                )}
-                                • Decode Errors:
-                                ${formatNumber(
-                                    session.decode_errors
-                                )}
+                                CRC Errors: ${formatNumber(session.crc_errors)}
+                                • Decode Errors: ${formatNumber(session.decode_errors)}
                             </div>
                         </div>
 
@@ -1778,6 +1782,27 @@ async function loadHistory() {
                             onclick="openHistorySession('${encodedFile}')">
                             View Details
                         </button>
+                    </div>
+                `;
+            }
+
+            sessionsHtml += `
+                <div class="card" style="margin-bottom:12px;">
+                    <div style="
+                        display:flex;
+                        justify-content:space-between;
+                        align-items:center;
+                        gap:12px;
+                        flex-wrap:wrap;
+                    ">
+                        <strong>${escapeHtml(dateLabel)}</strong>
+                        <span class="status-sub">
+                            ${daySessions.length} recording session${daySessions.length === 1 ? "" : "s"}
+                        </span>
+                    </div>
+
+                    <div style="margin-top:8px;">
+                        ${recordingRows}
                     </div>
                 </div>
             `;
