@@ -2,5 +2,5 @@ fastapi
 uvicorn[standard]
 pyrtcm
 python-multipart
-supabase==2.33.0python-dotenv
+supabase==2.33.0
 python-dotenv
