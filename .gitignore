@@ -11,3 +11,5 @@ backend/main.py.before_*
 backend/main.py.backup
 frontend/index.html.before_*
 backend/recordings/*.json
+
+.env

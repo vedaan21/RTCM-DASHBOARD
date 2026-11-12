@@ -11,6 +11,7 @@ import time
 import os
 import math
 from supabase import create_client, Client
+from dotenv import load_dotenv
 
 from pyrtcm import RTCMReader, RTCM_DATA_FIELDS, datadesc
 from backend.ntrip_client import NTRIPClient
@@ -46,6 +47,8 @@ RECORDING_FILE = RECORDINGS_DIR / "rtcm_test_2026-09-22.bin"
 # SUPABASE STORAGE
 # =========================================================
 
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
 SUPABASE_BUCKET = "rtcm-history"
@@ -78,6 +81,133 @@ def upload_recording_to_supabase(path: Path):
 if SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY:
     supabase = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
 
+
+def upload_storage_object(object_name: str, content: bytes, content_type: str):
+    """Upload or replace one object in private Supabase Storage."""
+    if supabase is None:
+        return False
+    try:
+        supabase.storage.from_(SUPABASE_BUCKET).upload(
+            path=object_name,
+            file=content,
+            file_options={
+                "upsert": "true",
+                "content-type": content_type,
+                "cache-control": "3600",
+            },
+        )
+        return True
+    except Exception as exc:
+        print(f"Supabase upload failed for {object_name}: {exc}")
+        return False
+
+
+def upload_recording_bundle(path: Path):
+    """Upload a recording and its History metadata sidecars."""
+    if supabase is None or not path.exists():
+        return False
+
+    files = [
+        (path, "application/octet-stream"),
+        (path.with_suffix(".json"), "application/json"),
+        (path.with_suffix(".timeline.jsonl"), "application/x-ndjson"),
+    ]
+
+    success = True
+    with supabase_upload_lock:
+        for file_path, content_type in files:
+            if file_path.exists():
+                try:
+                    uploaded = upload_storage_object(
+                        file_path.name,
+                        file_path.read_bytes(),
+                        content_type,
+                    )
+                    success = uploaded and success
+                except OSError as exc:
+                    print(f"Could not read {file_path.name}: {exc}")
+                    success = False
+
+    return success
+
+
+def download_recording_from_supabase(filename: str):
+    """Download a private Storage object; return None if unavailable."""
+    if supabase is None:
+        return None
+    try:
+        return supabase.storage.from_(SUPABASE_BUCKET).download(filename)
+    except Exception as exc:
+        print(f"Supabase download failed for {filename}: {exc}")
+        return None
+
+
+
+def list_supabase_recordings():
+    """List RTCM binary recordings stored in Supabase."""
+    if supabase is None:
+        return []
+
+    try:
+        objects = supabase.storage.from_(SUPABASE_BUCKET).list(
+            "",
+            {
+                "limit": 1000,
+                "offset": 0,
+                "sortBy": {"column": "name", "order": "desc"},
+            },
+        )
+        return [
+            item for item in objects
+            if item.get("name", "").endswith(".bin")
+        ]
+    except Exception as exc:
+        print(f"Supabase recording list failed: {exc}")
+        return []
+
+
+def ensure_recording_local(filename: str):
+    """Return a local recording, downloading it from Supabase if needed."""
+    if Path(filename).name != filename:
+        return None
+
+    path = RECORDINGS_DIR / filename
+
+    if path.exists() and path.is_file():
+        return path
+
+    content = download_recording_from_supabase(filename)
+    if content is None:
+        return None
+
+    try:
+        path.write_bytes(content)
+        return path
+    except OSError as exc:
+        print(f"Could not cache recording {filename}: {exc}")
+        return None
+
+
+def ensure_sidecar_local(filename: str):
+    """Download a JSON or timeline sidecar when it is not cached locally."""
+    if Path(filename).name != filename:
+        return None
+
+    path = RECORDINGS_DIR / filename
+
+    if path.exists() and path.is_file():
+        return path
+
+    content = download_recording_from_supabase(filename)
+    if content is None:
+        return None
+
+    try:
+        path.write_bytes(content)
+        return path
+    except OSError as exc:
+        print(f"Could not cache sidecar {filename}: {exc}")
+        return None
 
 
 # =========================================================
@@ -1178,6 +1308,7 @@ live_state = {
 }
 
 recording_lock = Lock()
+supabase_upload_lock = Lock()
 
 recording_state = {
     "active": False,
@@ -1185,10 +1316,21 @@ recording_state = {
     "started_at": None,
     "bytes": 0,
     "frames": 0,
-    "day": None,
 }
 
-AUTO_RECORDING_RETENTION_DAYS = 7
+auto_recording_state = {
+    "active": False,
+    "file": None,
+    "started_at": None,
+    "bytes": 0,
+    "frames": 0,
+    "segment": None,
+    "history_cache": None,
+    "last_upload_at": None,
+    "upload_in_progress": False,
+}
+
+AUTO_RECORDING_RETENTION_DAYS = 1
 
 
 def cleanup_old_recordings():
@@ -1196,25 +1338,70 @@ def cleanup_old_recordings():
         days=AUTO_RECORDING_RETENTION_DAYS
     )
 
-    for path in RECORDINGS_DIR.glob("*.bin"):
+    active_file = auto_recording_state.get("file")
+    active_name = Path(active_file).name if active_file else None
+
+    # Clean up only automatic local recordings.
+    for path in RECORDINGS_DIR.glob("auto_*.bin"):
+        if path.name == active_name:
+            continue
+
         try:
-            if datetime.fromtimestamp(
-                path.stat().st_mtime,
-                tz=timezone.utc
-            ) < cutoff:
+            segment_time = datetime.strptime(
+                path.name[5:-4], "%Y%m%d_%H%M"
+            ).replace(tzinfo=timezone.utc)
+
+            if segment_time < cutoff:
                 path.unlink()
 
-                cache_path = path.with_suffix(".json")
-                timeline_path = path.with_suffix(".timeline.jsonl")
-                for old_file in (cache_path, timeline_path):
+                for old_file in (
+                    path.with_suffix(".json"),
+                    path.with_suffix(".timeline.jsonl"),
+                ):
                     try:
                         old_file.unlink()
                     except OSError:
                         pass
-        except OSError:
+
+        except (OSError, ValueError):
             continue
 
+    # Apply the same filename-based retention to Supabase.
+    if supabase is not None:
+        try:
+            expired_objects = []
 
+            for item in list_supabase_recordings():
+                filename = item.get("name", "")
+
+                if not filename.startswith("auto_") or not filename.endswith(".bin"):
+                    continue
+
+                try:
+                    segment_time = datetime.strptime(
+                        filename[5:-4], "%Y%m%d_%H%M"
+                    ).replace(tzinfo=timezone.utc)
+                except ValueError:
+                    continue
+
+                if segment_time < cutoff:
+                    expired_objects.extend([
+                        filename,
+                        Path(filename).with_suffix(".json").name,
+                        Path(filename).with_suffix(".timeline.jsonl").name,
+                    ])
+
+            if expired_objects:
+                supabase.storage.from_(SUPABASE_BUCKET).remove(
+                    list(dict.fromkeys(expired_objects))
+                )
+                print(
+                    f"Supabase retention: removed "
+                    f"{len(set(expired_objects))} expired objects."
+                )
+
+        except Exception as exc:
+            print(f"Supabase retention cleanup failed: {exc}")
 
 def history_cache_path(recording_path):
     return recording_path.with_suffix(".json")
@@ -1299,33 +1486,110 @@ def get_history_cache(path):
     return cache
 
 
-def ensure_daily_recording():
+def upload_active_recording_snapshot(path: Path):
+    """Upload a consistent snapshot without blocking the live recording worker."""
+    try:
+        with supabase_upload_lock:
+            with recording_lock:
+                files = [
+                    (path, "application/octet-stream"),
+                    (path.with_suffix(".json"), "application/json"),
+                    (path.with_suffix(".timeline.jsonl"), "application/x-ndjson"),
+                ]
+                snapshots = [
+                    (file_path.name, file_path.read_bytes(), content_type)
+                    for file_path, content_type in files
+                    if file_path.exists()
+                ]
+
+            success = bool(snapshots) and snapshots[0][0] == path.name
+            for name, content, content_type in snapshots:
+                uploaded = upload_storage_object(name, content, content_type)
+                success = uploaded and success
+
+            if not success:
+                print(f"Supabase snapshot upload incomplete: {path.name}")
+    except Exception as exc:
+        print(f"Supabase snapshot upload failed for {path.name}: {exc}")
+    finally:
+        with recording_lock:
+            if auto_recording_state.get("file") == str(path):
+                auto_recording_state["upload_in_progress"] = False
+
+
+def schedule_active_recording_upload():
+    """Schedule an upload at most once per minute; call while holding recording_lock."""
+    state = auto_recording_state
+    if not state.get("active") or state.get("upload_in_progress"):
+        return
+
     now = datetime.now(timezone.utc)
-    day = now.strftime("%Y-%m-%d")
+    previous = state.get("last_upload_at")
+
+    if previous:
+        try:
+            previous_time = datetime.fromisoformat(previous)
+            if (now - previous_time).total_seconds() < 60:
+                return
+        except (TypeError, ValueError):
+            pass
+
+    filename = state.get("file")
+    if not filename:
+        return
+
+    state["last_upload_at"] = now.isoformat()
+    state["upload_in_progress"] = True
+
+    Thread(
+        target=upload_active_recording_snapshot,
+        args=(Path(filename),),
+        daemon=True,
+    ).start()
+
+
+def ensure_daily_recording():
+    """Create a separate automatic RTCM recording every five minutes."""
+    now = datetime.now(timezone.utc)
+    minute = (now.minute // 5) * 5
+    segment_key = now.strftime("%Y%m%d_%H") + f"{minute:02d}"
+
+    previous_path = None
 
     with recording_lock:
-        current_file = recording_state.get("file")
+        current_file = auto_recording_state.get("file")
 
         if (
-            recording_state.get("active")
-            and recording_state.get("day") == day
+            auto_recording_state.get("active")
+            and auto_recording_state.get("segment") == segment_key
             and current_file
         ):
             return Path(current_file)
 
-        filename = f"{day}.bin"
-        path = RECORDINGS_DIR / filename
+        if current_file:
+            candidate = Path(current_file)
+            if candidate.exists() and candidate.stat().st_size > 0:
+                previous_path = candidate
+
+        path = RECORDINGS_DIR / f"auto_{segment_key}.bin"
         path.touch(exist_ok=True)
 
-        recording_state.update({
+        auto_recording_state.update({
             "active": True,
             "file": str(path),
             "started_at": now.isoformat(),
             "bytes": path.stat().st_size,
             "frames": 0,
-            "day": day,
+            "segment": segment_key,
             "history_cache": load_history_cache(path),
         })
+
+    if previous_path is not None:
+        Thread(
+            target=upload_recording_bundle,
+            args=(previous_path,),
+            daemon=True,
+        ).start()
 
     cleanup_old_recordings()
     return path
@@ -1518,10 +1782,10 @@ def save_recording_data(data, frames, frame_times=None):
         with path.open("ab") as output:
             output.write(data)
 
-        recording_state["bytes"] += len(data)
-        recording_state["frames"] += len(frames)
+        auto_recording_state["bytes"] += len(data)
+        auto_recording_state["frames"] += len(frames)
 
-        cache = recording_state.get("history_cache")
+        cache = auto_recording_state.get("history_cache")
         if cache is None:
             cache = load_history_cache(path)
 
@@ -1569,8 +1833,10 @@ def save_recording_data(data, frames, frame_times=None):
 
         cache["size_bytes"] = path.stat().st_size
         cache["updated_at"] = datetime.now(timezone.utc).isoformat()
-        recording_state["history_cache"] = cache
+        auto_recording_state["history_cache"] = cache
         write_history_cache(path, cache)
+
+        schedule_active_recording_upload()
 
 
 def live_worker():
@@ -2049,19 +2315,23 @@ def recording_status():
 
 @app.get("/api/rtcm/download")
 def download_recording():
-    files = sorted(
-        RECORDINGS_DIR.glob("*.bin"),
-        key=lambda item: item.stat().st_mtime,
-        reverse=True
-    )
+    """Download the newest available local or Supabase RTCM recording."""
+    sessions = history_sessions()
 
-    if not files:
+    if not sessions["sessions"]:
         raise HTTPException(
             status_code=404,
             detail="No RTCM recording available"
         )
 
-    path = files[0]
+    filename = sessions["sessions"][0]["file"]
+    path = ensure_recording_local(filename)
+
+    if path is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Latest RTCM recording could not be retrieved"
+        )
 
     from fastapi.responses import FileResponse
 
@@ -2199,58 +2469,106 @@ async def import_history_recording(file: UploadFile = File(...)):
 
 @app.get("/api/history/sessions")
 def history_sessions():
-    """
-    Return automatic RTCM history summaries for the last 7 days.
-    Uses cached statistics instead of re-parsing binary recordings.
-    """
-
+    """Return the last 24 hours of local and Supabase RTCM recordings."""
     now = datetime.now(timezone.utc)
     last_24h = now - timedelta(days=1)
-    last_7d = now - timedelta(days=AUTO_RECORDING_RETENTION_DAYS)
+    retention_cutoff = now - timedelta(days=AUTO_RECORDING_RETENTION_DAYS)
 
     sessions = []
+    seen = set()
 
-    for path in sorted(
-        RECORDINGS_DIR.glob("*.bin"),
-        key=lambda item: item.stat().st_mtime,
-        reverse=True
-    ):
+    def add_session(filename, size_bytes, modified, cache):
+        if filename in seen or size_bytes <= 0 or modified < retention_cutoff:
+            return
+
+        seen.add(filename)
+        message_counts = dict(cache.get("message_counts", {}))
+
         try:
-            stat = path.stat()
-            modified = datetime.fromtimestamp(
-                stat.st_mtime,
-                tz=timezone.utc
-            )
-
-            if modified < last_7d or stat.st_size == 0:
-                continue
-
-            cache = get_history_cache(path)
-            message_counts = dict(cache.get("message_counts", {}))
-
+            recording_date = datetime.strptime(
+                Path(filename).stem, "%Y-%m-%d"
+            ).date()
+        except ValueError:
             try:
-                recording_date = datetime.strptime(path.stem, "%Y-%m-%d").date()
+                recording_date = datetime.strptime(
+                    Path(filename).stem.replace("auto_", ""),
+                    "%Y%m%d_%H%M",
+                ).date()
             except ValueError:
                 recording_date = modified.date()
 
-            sessions.append({
-                "file": path.name,
-                "size_bytes": stat.st_size,
-                "modified_unix": int(stat.st_mtime),
-                "modified_utc": modified.isoformat(),
-                "date": recording_date.isoformat(),
-                "time": modified.strftime("%H:%M:%S"),
-                "within_last_24h": modified >= last_24h,
-                "within_last_7d": modified >= last_7d,
-                "rtcm_messages": int(cache.get("rtcm_messages", 0)),
-                "message_types": len(message_counts),
-                "message_counts": message_counts,
-                "crc_errors": int(cache.get("crc_errors", 0)),
-                "decode_errors": int(cache.get("decode_errors", 0))
-            })
+        sessions.append({
+            "file": filename,
+            "size_bytes": size_bytes,
+            "modified_unix": int(modified.timestamp()),
+            "modified_utc": modified.isoformat(),
+            "date": recording_date.isoformat(),
+            "time": modified.strftime("%H:%M:%S"),
+            "within_last_24h": modified >= last_24h,
+            "rtcm_messages": int(cache.get("rtcm_messages", 0)),
+            "message_types": len(message_counts),
+            "message_counts": message_counts,
+            "crc_errors": int(cache.get("crc_errors", 0)),
+            "decode_errors": int(cache.get("decode_errors", 0)),
+        })
+
+    # Local recordings are preferred when the same file exists in both places.
+    for path in RECORDINGS_DIR.glob("*.bin"):
+        try:
+            stat = path.stat()
+            modified = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
+            if stat.st_size <= 0 or modified < retention_cutoff:
+                continue
+
+            cache = get_history_cache(path)
+            add_session(path.name, stat.st_size, modified, cache)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            continue
+
+    # Add recordings that exist in Supabase but not on local disk.
+    for item in list_supabase_recordings():
+        filename = item.get("name", "")
+        if not filename.endswith(".bin") or filename in seen:
+            continue
+
+        try:
+            metadata = item.get("metadata") or {}
+            size_bytes = int(metadata.get("size", 0))
+
+            modified_text = item.get("updated_at") or item.get("created_at")
+            if modified_text:
+                modified = datetime.fromisoformat(
+                    modified_text.replace("Z", "+00:00")
+                ).astimezone(timezone.utc)
+            else:
+                modified = now
+
+            if modified < retention_cutoff:
+                continue
+
+            # The JSON sidecar contains cached RTCM counts and error totals.
+            sidecar = ensure_sidecar_local(
+                Path(filename).with_suffix(".json").name
+            )
+            if sidecar is not None:
+                cache = load_history_cache(RECORDINGS_DIR / filename)
+            else:
+                cache = {}
+
+            size_bytes = max(
+                size_bytes,
+                int(cache.get("size_bytes", 0)),
+            )
+
+            add_session(filename, size_bytes, modified, cache)
 
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             continue
+
+    sessions.sort(
+        key=lambda session: session["modified_unix"],
+        reverse=True,
+    )
 
     last_24h_sessions = [
         session for session in sessions
@@ -2265,26 +2583,15 @@ def history_sessions():
             "rtcm_messages": sum(s["rtcm_messages"] for s in last_24h_sessions),
             "message_types": len({
                 mt
-                for s in last_24h_sessions
-                for mt in s["message_counts"]
+                for session in last_24h_sessions
+                for mt in session["message_counts"]
             }),
             "crc_errors": sum(s["crc_errors"] for s in last_24h_sessions),
-            "decode_errors": sum(s["decode_errors"] for s in last_24h_sessions)
+            "decode_errors": sum(s["decode_errors"] for s in last_24h_sessions),
         },
-        "last_7d": {
-            "session_count": len(sessions),
-            "data_bytes": sum(s["size_bytes"] for s in sessions),
-            "rtcm_messages": sum(s["rtcm_messages"] for s in sessions),
-            "message_types": len({
-                mt
-                for s in sessions
-                for mt in s["message_counts"]
-            }),
-            "crc_errors": sum(s["crc_errors"] for s in sessions),
-            "decode_errors": sum(s["decode_errors"] for s in sessions)
-        },
-        "sessions": sessions
+        "sessions": sessions,
     }
+
 
 @app.get("/api/history/session/{filename}")
 def history_session_messages(filename: str):
@@ -2297,12 +2604,12 @@ def history_session_messages(filename: str):
             detail="Invalid recording filename"
         )
 
-    path = RECORDINGS_DIR / filename
+    path = ensure_recording_local(filename)
 
-    if not path.exists() or not path.is_file():
+    if path is None:
         raise HTTPException(
             status_code=404,
-            detail="History recording not found"
+            detail="History recording not found in local cache or Supabase"
         )
 
     frames = read_rtcm_frames(path)
@@ -2350,12 +2657,12 @@ def history_session_message(filename: str, message_type: int):
             detail="Invalid recording filename"
         )
 
-    path = RECORDINGS_DIR / filename
+    path = ensure_recording_local(filename)
 
-    if not path.exists() or not path.is_file():
+    if path is None:
         raise HTTPException(
             status_code=404,
-            detail="History recording not found"
+            detail="History recording not found in local cache or Supabase"
         )
 
     frames = read_rtcm_frames(path)
@@ -2708,7 +3015,24 @@ def history_timeline(
     all_window_rows = []
     all_types = set()
 
-    for timeline_file in RECORDINGS_DIR.glob("*.timeline.jsonl"):
+    timeline_files = {
+        path.name: path
+        for path in RECORDINGS_DIR.glob("*.timeline.jsonl")
+    }
+
+    # Include timeline sidecars for recordings stored in Supabase.
+    for recording in list_supabase_recordings():
+        filename = recording.get("name", "")
+        if not filename.endswith(".bin"):
+            continue
+
+        timeline_name = Path(filename).with_suffix(".timeline.jsonl").name
+        if timeline_name not in timeline_files:
+            timeline_path = ensure_sidecar_local(timeline_name)
+            if timeline_path is not None:
+                timeline_files[timeline_name] = timeline_path
+
+    for timeline_file in timeline_files.values():
         try:
             with timeline_file.open("r", encoding="utf-8") as source:
                 for line in source:
